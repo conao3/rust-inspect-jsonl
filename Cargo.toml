@@ -9,5 +9,5 @@ repository = "https://github.com/conao3/rust-inspect-jsonl"
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 unicode-width = "0.2.3"
