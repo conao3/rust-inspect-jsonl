@@ -34,6 +34,21 @@ fn scalar(value: &Value) -> String {
     }
 }
 
+// Keep user-controlled strings from changing text columns or moving the cursor.
+// Table cells still support multiline values and expand tabs for display.
+fn visible(value: &str, multiline: bool) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        match ch {
+            '\n' if multiline => out.push(ch),
+            '\t' if multiline => out.push_str("    "),
+            ch if ch.is_control() => out.extend(ch.escape_debug()),
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
 fn is_scalar(value: &Value) -> bool {
     !matches!(value, Value::Array(_) | Value::Object(_))
 }
@@ -41,9 +56,9 @@ fn is_scalar(value: &Value) -> bool {
 fn line(label: Option<&str>, values: Vec<String>, out: &mut String) {
     let mut fields = Vec::new();
     if let Some(label) = label {
-        fields.push(label.to_uppercase());
+        fields.push(visible(&label.to_uppercase(), false));
     }
-    fields.extend(values);
+    fields.extend(values.iter().map(|value| visible(value, false)));
     out.push_str(&fields.join("\t"));
     out.push('\n');
 }
@@ -82,7 +97,7 @@ fn cell_lines(value: &Value) -> Vec<String> {
         Value::Array(items) => items.iter().map(scalar).collect::<Vec<_>>().join("\n"),
         value => scalar(value),
     };
-    let rendered = rendered.replace('\t', "    ");
+    let rendered = visible(&rendered, true);
     let lines: Vec<String> = rendered.lines().map(str::to_string).collect();
     if lines.is_empty() {
         vec![String::new()]
@@ -96,6 +111,7 @@ fn pad(value: &str, width: usize) -> String {
 }
 
 fn table(title: &str, value: &Value, out: &mut String) {
+    let title = &visible(title, false);
     match value {
         Value::Object(map) => {
             let rows: Vec<(String, Vec<String>)> = map
@@ -104,7 +120,7 @@ fn table(title: &str, value: &Value, out: &mut String) {
                     is_scalar(value)
                         || matches!(value, Value::Array(items) if items.iter().all(is_scalar))
                 })
-                .map(|(key, value)| (key.clone(), cell_lines(value)))
+                .map(|(key, value)| (visible(key, false), cell_lines(value)))
                 .collect();
             let key_width = rows.iter().map(|(key, _)| key.width()).max().unwrap_or(0);
             let value_width = rows
@@ -127,7 +143,9 @@ fn table(title: &str, value: &Value, out: &mut String) {
                 "-".repeat(key_width + 2),
                 "-".repeat(value_width + 2)
             );
-            if !rows.is_empty() {
+            if rows.is_empty() {
+                out.push_str(&format!("{}\n", "-".repeat(inner + 2)));
+            } else {
                 out.push_str(&border);
                 for (key, lines) in &rows {
                     for (index, line) in lines.iter().enumerate() {
