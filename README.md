@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/banner.png" alt="rust-inspect-jsonl: inspect Claude and Codex JSONL session logs" width="880">
+  <img src="docs/assets/banner.png" alt="inspect-jsonl: inspect Claude and Codex JSONL session logs" width="880">
 </p>
 
 <p align="center"><strong>Inspect Claude and Codex JSONL session logs from the command line</strong></p>
@@ -18,7 +18,7 @@
   <a href="#verification">Verification</a>
 </p>
 
-# rust-inspect-jsonl
+# inspect-jsonl
 
 `rust-inspect-jsonl` reads a Claude or Codex JSONL session log and turns each JSON line into a normalized event: line number, timestamp, event type, tool name, token usage, and payload kind and length.
 
