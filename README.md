@@ -33,6 +33,12 @@ The output is NDJSON, so you can pipe it into `jq`. See [`session inspect-sessio
 
 ## Install and develop
 
+Install from crates.io with Cargo:
+
+```sh
+cargo install rust-inspect-jsonl
+```
+
 The repository ships a Nix flake with a dev shell for the Rust toolchain.
 
 ```sh
@@ -109,6 +115,17 @@ nix develop -c cargo fmt --check
 nix develop -c cargo check
 nix develop -c cargo clippy --all-targets -- -D warnings
 nix develop -c cargo test
+```
+
+## Release
+
+After CI passes on `master`, run [release.yml](.github/workflows/release.yml)
+with a `patch`, `minor`, or `major` bump. The workflow verifies the package,
+pushes the version commit and tag together, publishes to crates.io using
+OIDC Trusted Publishing, and creates a GitHub Release with generated notes.
+
+```sh
+gh workflow run release.yml --repo conao3/rust-inspect-jsonl --ref master -f version_bump=patch
 ```
 
 ## License
