@@ -20,26 +20,44 @@
 
 # inspect-jsonl
 
-`rust-inspect-jsonl` reads a Claude or Codex JSONL session log and turns each JSON line into a normalized event: line number, timestamp, event type, tool name, token usage, and payload kind and length.
+Raw Claude Code and OpenAI Codex JSONL session logs bury timestamps, token usage, and payload sizes inside dialect-specific wrappers (`message.content`, `payload`, `token_count.info.last_token_usage`), omit tool names on result records (`tool_result`, `function_call_output`), and mix thinking signatures or encrypted blobs into raw byte counts.
 
-The CLI takes input in the AWS CLI grammar: `rust-inspect-jsonl [global options] <command> <subcommand> [--parameter value ...]`.
+Run one command to stream a normalized NDJSON record per event plus a final parse summary:
 
 ```sh
 rust-inspect-jsonl session inspect-session --session-log file://session.jsonl
-cat session.jsonl | rust-inspect-jsonl session inspect-session --session-log -
 ```
 
-The output is NDJSON, so you can pipe it into `jq`. See [`session inspect-session`](#session-inspect-session) for the event format.
+Before (`session.jsonl`):
+
+```json
+{"type":"assistant","timestamp":"2026-02-27T09:36:33Z","message":{"usage":{"input_tokens":120,"output_tokens":45},"content":[{"type":"thinking","thinking":"Inspect lib.rs","signature":"sig_demo"},{"type":"tool_use","id":"toolu_01","name":"Read","input":{"file_path":"src/lib.rs"}}]}}
+{"type":"user","timestamp":"2026-02-27T09:36:34Z","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_01","content":"pub mod session;\n"}]}}
+```
+
+After (stdout):
+
+```json
+{"LineNumber":1,"Timestamp":"2026-02-27T09:36:33Z","EventType":"assistant","ToolName":"Read","Usage":{"input_tokens":120,"output_tokens":45},"Payload":{"Kind":"thinking","Chars":40}}
+{"LineNumber":2,"Timestamp":"2026-02-27T09:36:34Z","EventType":"user","ToolName":"Read","Usage":{},"Payload":{"Kind":"tool_result","Chars":17}}
+{"ParsedLines":2,"SkippedLines":[]}
+```
 
 ## Install and develop
 
-Install from crates.io with Cargo:
+Run directly with Nix:
+
+```sh
+nix run github:conao3/rust-inspect-jsonl -- session inspect-session --session-log file://session.jsonl
+```
+
+Or install from crates.io with Cargo:
 
 ```sh
 cargo install rust-inspect-jsonl
 ```
 
-The repository ships a Nix flake with a dev shell for the Rust toolchain.
+The repository ships a Nix flake with the package, checks, formatter, and Rust development shell:
 
 ```sh
 nix develop
@@ -48,29 +66,31 @@ cargo run -- session inspect-session --session-log file://session.jsonl
 
 ## Grammar
 
+The CLI uses an AWS CLI-style grammar: `rust-inspect-jsonl [global options] <command> <subcommand> [--parameter value ...]`.
+
 - Parameters are named `--kebab-case` options. The CLI takes no positional arguments.
-- A value starting with `file://` names a file to read. For `--session-log`, `-` reads stdin (`file:///dev/stdin` also works), and any other value is literal JSONL.
+- `file://` is a literal prefix stripped from known non-enum option values (no percent-decoding and no `~` expansion; non-streamed parameter files are capped at 16 MiB). For `--session-log`, `file://<path>` streams the file line by line, `-` reads stdin (`file:///dev/stdin` also works), and any other value is parsed as literal JSONL (with a `did you mean file://...` hint if a bare existing path fails as non-JSONL).
 - Global options: `--output json|text|table` (default `json`), `--debug` (also reports each skipped line on stderr), `--version`.
-- `help` works at each level: `rust-inspect-jsonl help`, `rust-inspect-jsonl session help`, `rust-inspect-jsonl session inspect-session help`.
+- Trailing `help` works at every hierarchy level: `rust-inspect-jsonl help`, `rust-inspect-jsonl session help`, `rust-inspect-jsonl session inspect-session help`.
 
 Exit codes:
 
 | Code | Meaning |
 |------|---------|
-| `0` | Success |
-| `252` | Syntax or parameter error, including a `file://` path the CLI cannot open |
-| `254` | Input read error, or the log has non-empty lines but none is JSON |
-| `255` | Other failures |
+| `0` | Success, including clean early exit when downstream closes stdout (`BrokenPipe`) |
+| `252` | CLI syntax or parameter error, including a `file://` path that cannot be opened or is a directory |
+| `254` | Mid-stream `--session-log` read error, or the log has non-empty lines and none is valid JSON |
+| `255` | Output write failure (other than `BrokenPipe`) or unexpected internal error |
 
 ### Streaming exception
 
-`session inspect-session` streams its result instead of printing one JSON document at the end:
+`session inspect-session` streams its result instead of buffering one JSON document until EOF:
 
-- `--output json` writes NDJSON: one compact JSON object per parsed event as soon as the CLI reads its line, then one summary line.
-- `--output text` and `--output table` render each record separately and escape control characters that would disrupt the layout.
-- If every non-empty line is invalid, the CLI writes the summary before exiting with code `254`. An empty or blank-only log succeeds.
+- `--output json` writes NDJSON directly to a buffered stdout writer (flushing per record when reading stdin or writing to a terminal): one compact JSON object per parsed event, followed by one summary line.
+- `--output text` and `--output table` render each record separately and escape ASCII/C1 control characters, Unicode bidirectional controls (`U+061C`, `U+200E`, `U+200F`, `U+202A..U+202E`, `U+2066..U+2069`), line/paragraph separators (`U+2028`, `U+2029`), and `U+FEFF`.
+- If every non-empty line is invalid, the CLI writes the summary before exiting with code `254`. An empty, ASCII-whitespace-only, or UTF-8-BOM-only log succeeds with `ParsedLines: 0`.
 
-The inspector reads file and stdin input one line at a time, including a final line without a newline. It retains the input buffer up to the largest line seen, plus skipped-line diagnostics and IDs of observed tool calls still awaiting a result. It does not accumulate parsed events. `--summary-only` also skips tracking tool calls.
+The inspector reads file and stdin input one line at a time, including a final line without a newline, and shrinks its line buffer back to 64 KiB after oversized lines. It retains skipped-line diagnostics and IDs of observed tool calls still awaiting their first result, without accumulating parsed events. `--summary-only` skips event emission and tool-call tracking.
 
 ## Commands
 
@@ -78,31 +98,35 @@ The inspector reads file and stdin input one line at a time, including a final l
 
 ```sh
 rust-inspect-jsonl session inspect-session --session-log file://session.jsonl
+cat session.jsonl | rust-inspect-jsonl session inspect-session --session-log -
 ```
 
 Parameters:
 
-- `--session-log`: the raw JSONL session log (literal JSONL, `file://<path>`, or `-` for stdin).
-- `--summary-only`: omit events and print only the summary, with the same counts, diagnostics, and exit status.
+- `--session-log`: raw JSONL session log (`file://<path>`, `-` or `file:///dev/stdin` for stdin, or literal JSONL text).
+- `--summary-only`: omit event records and print only the final summary with identical counts, diagnostics, and exit status.
 
-Output: one event per valid JSON line, then a summary. The inspector skips blank lines and recovers after invalid JSON or UTF-8; `SkippedLines` lists their original line numbers and errors.
+Normalization rules:
 
-- `ToolName` on a result is resolved from a preceding Claude `tool_use` or Codex `function_call` / `custom_tool_call` with the matching ID. If a record contains multiple tools, the first identifiable name is shown. An unmatched, unnamed result has `ToolName: null`.
-- `Usage` comes from the recorded usage without aggregation. For Codex `token_count` records, the CLI uses `last_token_usage` rather than the cumulative `total_token_usage`. It does not sum tokens, calculate costs, or reinterpret timestamps.
-- For recognized Codex tool records, `Payload` describes the arguments or result rather than counting the wrapping object.
+- **Input framing**: strips a leading UTF-8 BOM (`U+FEFF`) on line 1, reports UTF-16 LE/BE BOMs explicitly in `SkippedLines`, treats ASCII-whitespace-only lines as blank, and recovers after invalid UTF-8 or malformed JSON lines.
+- **`ToolName` resolution**: pairs Claude tool calls (`tool_use`, `server_tool_use`, `mcp_tool_use`) with tool results (`tool_result`, `mcp_tool_result`, `*_tool_result`) via `id` / `tool_use_id`, and pairs recognized Codex tool calls (`function_call`, `custom_tool_call`, `local_shell_call`, `web_search_call`, `mcp_tool_call`) with their `*_output` counterparts via `call_id` (falling back to `id`). Built-in Codex calls without an explicit `name` resolve to `"local_shell"` or `"web_search"`. Call IDs are consumed on the first matching result, so duplicate result records with the same ID resolve to `ToolName: null` unless the result carries its own tool name.
+- **`Usage` invariant**: always an unaggregated JSON object (`{}` when absent or `null`). If an outer `"usage"` field is `null`, lookup falls back to `message.usage`, `payload.usage`, or Codex `token_count` `payload.info.last_token_usage` (never cumulative `total_token_usage`).
+- **`Payload.Chars` sizing**: counts Unicode scalar values (`char` count, not UTF-8 byte length):
+  - `text`, `input_text`, `output_text`, `summary_text`, `reasoning_text`: scalar count of the `text` string.
+  - Claude `thinking`: scalar count of `thinking` only (`signature` is excluded); `redacted_thinking` counts as `0`.
+  - Claude `tool_use` (and `server_tool_use` / `mcp_tool_use`): full serialized JSON scalar count of `input` (or string scalar count when `input` is a string), without unwrapping inner `text`, `content`, or `input` keys inside tool arguments.
+  - Claude `tool_result`: sum of content blocks when `content` is an array, or direct scalar count of `content`.
+  - Codex tool records: measures `arguments` (`function_call`, `mcp_tool_call`), `input` (`custom_tool_call`), `action` (`local_shell_call`, `web_search_call`), or `output` (`*_output`) rather than the outer wrapper.
+  - Codex `reasoning`: measures non-empty `content`, falling back to `summary` items (`encrypted_content` is excluded).
+  - Fallback objects and primitives: compact JSON serialized scalar count.
 
-```json
-{"LineNumber":1,"Timestamp":"2026-02-27T09:36:33Z","EventType":"assistant","ToolName":null,"Usage":{"input_tokens":123,"output_tokens":45,"cache_read_input_tokens":1000},"Payload":{"Kind":"text","Chars":320}}
-{"ParsedLines":1,"SkippedLines":[]}
-```
-
-Keep only the events:
+Keep only the event lines:
 
 ```sh
 rust-inspect-jsonl session inspect-session --session-log file://session.jsonl | jq -c 'select(has("LineNumber"))' > events.inspect.jsonl
 ```
 
-Show just the parse summary of a stream:
+Show only the parse summary of a stream:
 
 ```sh
 cat session.jsonl | rust-inspect-jsonl session inspect-session --session-log - --summary-only
@@ -111,18 +135,15 @@ cat session.jsonl | rust-inspect-jsonl session inspect-session --session-log - -
 ## Verification
 
 ```sh
-nix develop -c cargo fmt --check
-nix develop -c cargo check
-nix develop -c cargo clippy --all-targets -- -D warnings
-nix develop -c cargo test
+nix develop --command make check
+nix fmt -- --check
+nix build --no-link
+nix develop --command cargo publish --locked --dry-run
 ```
 
 ## Release
 
-After CI passes on `master`, run [release.yml](.github/workflows/release.yml)
-with a `patch`, `minor`, or `major` bump. The workflow verifies the package,
-pushes the version commit and tag together, publishes to crates.io using
-OIDC Trusted Publishing, and creates a GitHub Release with generated notes.
+After CI passes on `master`, trigger [release.yml](.github/workflows/release.yml) with a `patch`, `minor`, or `major` bump. The workflow validates the SemVer version, runs `make check` and `cargo publish --locked --dry-run`, pushes the version commit and annotated tag atomically, publishes to crates.io via OIDC Trusted Publishing, and creates a GitHub Release with generated notes.
 
 ```sh
 gh workflow run release.yml --repo conao3/rust-inspect-jsonl --ref master -f version_bump=patch
