@@ -260,11 +260,38 @@ fn human_formats_escape_control_characters() {
 
 #[test]
 fn cli_exit_codes_distinguish_help_parameters_and_unusable_input() {
+    for help_args in [
+        &["help"][..],
+        &["session", "help"][..],
+        &["session", "inspect-session", "help"][..],
+    ] {
+        let output = binary().args(help_args).output().unwrap();
+        assert!(output.status.success(), "args: {help_args:?}");
+    }
     let output = inspect().arg("help").output().unwrap();
-    assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("--summary-only"));
     assert!(help.contains("--session-log"));
+
+    let output = inspect().args(["help", "extra"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(252));
+
+    let secret_file = format!("file://{}/Cargo.toml", env!("CARGO_MANIFEST_DIR"));
+    let output_eq = format!("--output={secret_file}");
+    for rejected in [
+        &["--session-log", "{}", &secret_file][..],
+        &["--session-log", "{}", "--", &secret_file][..],
+        &["--session-log", "{}", "--output", &secret_file][..],
+        &["--session-log", "{}", &output_eq][..],
+    ] {
+        let output = inspect().args(rejected).output().unwrap();
+        assert_eq!(output.status.code(), Some(252), "args: {rejected:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("[package]"),
+            "leaked file content for {rejected:?}: {stderr}"
+        );
+    }
 
     let output = binary().arg("--version").output().unwrap();
     assert!(output.status.success());
