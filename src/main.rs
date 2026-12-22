@@ -2,7 +2,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde::Serialize;
 use serde_json::Value;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Cursor, LineWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Cursor, IsTerminal, Write};
 use std::path::Path;
 
 use rust_inspect_jsonl::error::{Result, other, parameter, target, write_stderr_line};
@@ -10,6 +10,7 @@ use rust_inspect_jsonl::output::{self, OutputFormat};
 use rust_inspect_jsonl::{grammar, session};
 
 const SESSION_LOG: &str = "session-log";
+const STDOUT_BUFFER_CAPACITY: usize = 64 * 1024;
 
 #[derive(Parser)]
 #[command(
@@ -103,6 +104,33 @@ fn looks_like_bare_file_path(raw: &str) -> bool {
         && Path::new(raw).exists()
 }
 
+fn write_record<W: Write, T: Serialize>(
+    out: &mut W,
+    title: &str,
+    record: &T,
+    format: OutputFormat,
+    flush_each_record: bool,
+    pipe_closed: &mut bool,
+) -> Result<()> {
+    let mut map_io = |error: io::Error| {
+        if error.kind() == io::ErrorKind::BrokenPipe {
+            *pipe_closed = true;
+        }
+        other(format!("failed to write the output: {error}"))
+    };
+    match format {
+        OutputFormat::Json => output::write_json_line(&mut *out, record).map_err(&mut map_io)?,
+        OutputFormat::Text | OutputFormat::Table => {
+            let line = output::render_line(title, to_value(record)?, format)?;
+            out.write_all(line.as_bytes()).map_err(&mut map_io)?;
+        }
+    }
+    if flush_each_record {
+        out.flush().map_err(map_io)?;
+    }
+    Ok(())
+}
+
 fn run() -> Result<i32> {
     let mut root = Cli::command();
     root.build();
@@ -117,39 +145,48 @@ fn run() -> Result<i32> {
     };
 
     let Command::Session(SessionCommand::Inspect(args)) = cli.command;
+    let is_stdin_input = matches!(args.session_log.as_str(), "-" | "file:///dev/stdin");
+    let flush_each_record = is_stdin_input || io::stdout().is_terminal();
     let bare_file_hint =
         looks_like_bare_file_path(&args.session_log).then(|| args.session_log.clone());
     let title = grammar::pascal_case("inspect-session");
     let reader = open_session_log(args.session_log)?;
-    let mut out = LineWriter::new(io::stdout().lock());
+    let mut out = BufWriter::with_capacity(STDOUT_BUFFER_CAPACITY, io::stdout().lock());
     let mut pipe_closed = false;
 
     let stream_result = (|| -> Result<session::Summary> {
-        let mut write_line = |value: Value| -> Result<()> {
-            let line = output::render_line(&title, value, cli.output)?;
-            out.write_all(line.as_bytes()).map_err(|error| {
-                if error.kind() == io::ErrorKind::BrokenPipe {
-                    pipe_closed = true;
-                }
-                other(format!("failed to write the output: {error}"))
-            })
-        };
-        let mut summary = {
-            let mut emit_event = |event: session::Event<'_>| write_line(to_value(&event)?);
+        let summary = {
+            let mut emit_event = |event: session::Event<'_>| {
+                write_record(
+                    &mut out,
+                    &title,
+                    &event,
+                    cli.output,
+                    flush_each_record,
+                    &mut pipe_closed,
+                )
+            };
             session::inspect(
                 reader,
                 (!args.summary_only).then_some(&mut emit_event),
                 cli.debug,
             )?
         };
-        write_line(to_value(&summary)?)?;
+        write_record(
+            &mut out,
+            &title,
+            &summary,
+            cli.output,
+            false,
+            &mut pipe_closed,
+        )?;
         out.flush().map_err(|error| {
             if error.kind() == io::ErrorKind::BrokenPipe {
                 pipe_closed = true;
             }
             other(format!("failed to write the output: {error}"))
         })?;
-        Ok(std::mem::take(&mut summary))
+        Ok(summary)
     })();
 
     let summary = match stream_result {

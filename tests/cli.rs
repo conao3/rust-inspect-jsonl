@@ -240,22 +240,34 @@ fn debug_reports_skips_without_echoing_inline_input() {
 
 #[test]
 fn human_formats_escape_control_characters() {
-    let line = r#"{"type":"tab\tline\nreturn\rgo","usage":{"wide\n語":"on\u0007off"}}"#;
+    let line = r#"{"type":"tab\tline\nreturn\rgo\u202e\u2066\u2028\u2029\ufeff","usage":{"wide\n語":"on\u0007off"}}"#;
     for format in ["text", "table"] {
         let output = run_stdin(line.as_bytes(), "-", &["--output", format]);
         assert!(output.status.success());
         let output = String::from_utf8(output.stdout).unwrap();
-        assert!(output.contains("return\\rgo"));
+        assert!(output.contains("return\\rgo\\u{202e}\\u{2066}\\u{2028}\\u{2029}\\u{feff}"));
         assert!(!output.contains('\r'));
         assert!(!output.contains('\u{7}'));
+        assert!(!output.contains('\u{202e}'));
+        assert!(!output.contains('\u{2066}'));
+        assert!(!output.contains('\u{2028}'));
+        assert!(!output.contains('\u{2029}'));
+        assert!(!output.contains('\u{feff}'));
         if format == "text" {
-            assert!(output.contains("tab\\tline\\nreturn\\rgo"));
+            assert!(
+                output.contains(
+                    "tab\\tline\\nreturn\\rgo\\u{202e}\\u{2066}\\u{2028}\\u{2029}\\u{feff}"
+                )
+            );
         } else {
             assert!(output.contains("wide\\n語"));
         }
     }
     let output = run_stdin(line.as_bytes(), "-", &[]);
-    assert_eq!(records(&output, 0)[0]["EventType"], "tab\tline\nreturn\rgo");
+    assert_eq!(
+        records(&output, 0)[0]["EventType"],
+        "tab\tline\nreturn\rgo\u{202e}\u{2066}\u{2028}\u{2029}\u{feff}"
+    );
 }
 
 #[test]

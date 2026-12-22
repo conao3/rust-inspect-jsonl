@@ -1,5 +1,7 @@
 use clap::ValueEnum;
+use serde::Serialize;
 use serde_json::Value;
+use std::io::{self, Write};
 use unicode_width::UnicodeWidthStr;
 
 use crate::error::{Result, other};
@@ -9,6 +11,14 @@ pub enum OutputFormat {
     Json,
     Text,
     Table,
+}
+
+pub fn write_json_line<W: Write, T: Serialize>(mut out: W, record: &T) -> io::Result<()> {
+    serde_json::to_writer(&mut out, record).map_err(|error| match error.io_error_kind() {
+        Some(kind) => io::Error::new(kind, error),
+        None => io::Error::other(error),
+    })?;
+    out.write_all(b"\n")
 }
 
 pub fn render_line(title: &str, value: Value, format: OutputFormat) -> Result<String> {
@@ -34,8 +44,23 @@ fn scalar(value: &Value) -> String {
     }
 }
 
-// Keep user-controlled strings from changing text columns or moving the cursor.
-// Table cells still support multiline values and expand tabs for display.
+pub fn is_unsafe_terminal_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+// Keep user-controlled strings from changing text columns, spoofing directionality,
+// or moving the cursor. Table cells still support multiline values and expand tabs.
 fn visible(value: &str, multiline: bool) -> String {
     let mut out = String::new();
     for ch in value.chars() {
@@ -43,6 +68,7 @@ fn visible(value: &str, multiline: bool) -> String {
             '\n' if multiline => out.push(ch),
             '\t' if multiline => out.push_str("    "),
             ch if ch.is_control() => out.extend(ch.escape_debug()),
+            ch if is_unsafe_terminal_char(ch) => out.extend(ch.escape_unicode()),
             ch => out.push(ch),
         }
     }
@@ -98,12 +124,7 @@ fn cell_lines(value: &Value) -> Vec<String> {
         value => scalar(value),
     };
     let rendered = visible(&rendered, true);
-    let lines: Vec<String> = rendered.lines().map(str::to_string).collect();
-    if lines.is_empty() {
-        vec![String::new()]
-    } else {
-        lines
-    }
+    rendered.split('\n').map(str::to_string).collect()
 }
 
 fn pad(value: &str, width: usize) -> String {
@@ -199,33 +220,65 @@ mod tests {
     #[test]
     fn text_puts_scalars_on_one_line_and_lists_under_their_key() {
         let value = json!({
-            "Channel": "email",
-            "Sealed": false,
-            "Attachments": [{"Path": "a.pdf", "Bytes": 3}],
-            "To": ["a@example.com", "b@example.com"],
+            "LineNumber": 1,
+            "EventType": "assistant",
+            "SkippedLines": [{"LineNumber": 2, "Error": "eof"}],
+            "UsageKeys": ["input_tokens", "output_tokens"],
         });
         let mut out = String::new();
         text(&value, None, &mut out);
         assert_eq!(
             out,
-            "email\tFalse\nATTACHMENTS\ta.pdf\t3\nTO\ta@example.com\tb@example.com\n"
+            "1\tassistant\nSKIPPEDLINES\t2\teof\nUSAGEKEYS\tinput_tokens\toutput_tokens\n"
         );
     }
 
     #[test]
     fn json_is_one_line() {
-        let value = json!({"ContentSha256": "abc", "Sealed": true});
+        let value = json!({"LineNumber": 1, "EventType": "assistant"});
         assert_eq!(
-            render_line("X", value, OutputFormat::Json).unwrap(),
-            "{\"ContentSha256\":\"abc\",\"Sealed\":true}\n"
+            render_line("InspectSession", value.clone(), OutputFormat::Json).unwrap(),
+            "{\"LineNumber\":1,\"EventType\":\"assistant\"}\n"
+        );
+        let mut buf = Vec::new();
+        write_json_line(&mut buf, &value).unwrap();
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "{\"LineNumber\":1,\"EventType\":\"assistant\"}\n"
         );
     }
 
     #[test]
     fn table_aligns_wide_characters() {
         let mut out = String::new();
-        table("Review", &json!({"Body": "本文\nab"}), &mut out);
+        table(
+            "InspectSession",
+            &json!({"EventType": "本文\nab"}),
+            &mut out,
+        );
         let widths: Vec<usize> = out.lines().map(UnicodeWidthStr::width).collect();
         assert!(widths.windows(2).all(|pair| pair[0] == pair[1]), "{out}");
+    }
+
+    #[test]
+    fn cell_lines_preserves_trailing_empty_array_elements() {
+        assert_eq!(cell_lines(&json!(["a", ""])), vec!["a", ""]);
+        assert_eq!(cell_lines(&json!([""])), vec![""]);
+    }
+
+    #[test]
+    fn visible_escapes_bidi_line_separators_and_bom() {
+        let tricky = "a\u{202E}b\u{2066}c\u{200E}d\u{061C}e\u{2028}f\u{2029}g\u{FEFF}h";
+        for multiline in [false, true] {
+            let escaped = visible(tricky, multiline);
+            assert!(escaped.contains("\\u{202e}"));
+            assert!(escaped.contains("\\u{2066}"));
+            assert!(escaped.contains("\\u{200e}"));
+            assert!(escaped.contains("\\u{61c}"));
+            assert!(escaped.contains("\\u{2028}"));
+            assert!(escaped.contains("\\u{2029}"));
+            assert!(escaped.contains("\\u{feff}"));
+            assert!(!escaped.chars().any(is_unsafe_terminal_char));
+        }
     }
 }
