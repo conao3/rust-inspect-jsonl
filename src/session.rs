@@ -216,9 +216,7 @@ impl ToolCalls {
         }
 
         let codex_target = value.get("payload").unwrap_or(value);
-        if let Some(kind) = field(codex_target, "type")
-            && let Some(role) = classify_codex_tool(kind)
-        {
+        if let Some(role) = field(codex_target, "type").and_then(classify_codex_tool) {
             let id = codex_call_id(codex_target);
             let name = match role {
                 CodexToolKind::Call { default_name } => {
@@ -295,8 +293,8 @@ fn payload_info(value: &Value) -> Result<PayloadInfo<'_>> {
 
     // For Codex tool records, report the size of the arguments, action, or output
     // rather than the wrapping record, and keep the tool record type as the kind.
-    if let Some(kind) = field(payload, "type")
-        && let Some(role) = classify_codex_tool(kind)
+    if let Some((kind, role)) =
+        field(payload, "type").and_then(|kind| classify_codex_tool(kind).map(|role| (kind, role)))
     {
         let chars = match (role, codex_tool_payload(kind, payload)) {
             (CodexToolKind::Call { .. }, Some(inner)) => raw_value_chars(inner)?,
@@ -307,8 +305,9 @@ fn payload_info(value: &Value) -> Result<PayloadInfo<'_>> {
     }
 
     if field(payload, "type") == Some("reasoning") {
-        if let Some(content) = payload.get("content").filter(|v| !v.is_null())
-            && !matches!(content, Value::Array(items) if items.is_empty())
+        if let Some(content) = payload
+            .get("content")
+            .filter(|v| !v.is_null() && !matches!(v, Value::Array(items) if items.is_empty()))
         {
             return Ok(PayloadInfo {
                 kind: payload_kind(content),

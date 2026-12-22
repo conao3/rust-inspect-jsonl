@@ -2,10 +2,13 @@
 name = "rust-inspect-jsonl"
 version = "0.2.1"
 edition = "2024"
+rust-version = "1.85"
 license = "Apache-2.0"
 description = "Inspect Claude/Codex JSONL session logs from the command line."
 repository = "https://github.com/conao3/rust-inspect-jsonl"
 readme = "README.md"
+keywords = ["jsonl", "claude", "codex", "cli", "logs"]
+categories = ["command-line-utilities", "development-tools"]
 include = ["/src/**", "/tests/**", "/Cargo.lock", "/README.md", "/LICENSE"]
 
 [dependencies]

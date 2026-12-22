@@ -147,8 +147,8 @@ fn prepare_with<R: Read>(
         }
         if let Some(rest) = token.strip_prefix("--") {
             if let Some((name, value)) = rest.split_once('=') {
-                if let Some(arg) = find_long(root, command, name)
-                    && should_expand(arg, name, streamed)
+                if find_long(root, command, name)
+                    .is_some_and(|arg| should_expand(arg, name, streamed))
                 {
                     let expanded = expand_value_with(value, open_stdin, max_bytes)?;
                     argv[index] = format!("--{name}={expanded}");

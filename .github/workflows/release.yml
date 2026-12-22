@@ -48,6 +48,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           current=$(nix develop --command cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == env.CRATE) | .version')
+          if [[ ! "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unsupported crate version '$current'; expected X.Y.Z."
+            exit 1
+          fi
           IFS=. read -r major minor patch <<< "$current"
           case "$BUMP" in
             major) version="$((major + 1)).0.0" ;;
@@ -70,6 +74,11 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           read -ra files <<< "$VERSION_FILES"
           git commit -m "Bump version to $VERSION" -- "${files[@]}"
+      - name: Check Rust workspace
+        env:
+          CARGO_BUILD_JOBS: '2'
+          RUST_TEST_THREADS: '2'
+        run: nix develop --command make check
       - name: Verify crate
         run: nix develop --command cargo publish --locked --dry-run
       - name: Bundle the version commit
