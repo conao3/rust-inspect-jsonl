@@ -1,11 +1,36 @@
 use serde_json::{Value, json};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn new(name: &str) -> Self {
+        let tmpdir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        fs::create_dir_all(&tmpdir).unwrap();
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = tmpdir.join(format!("{name}-{}-{seq}.jsonl", std::process::id()));
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
 
 fn binary() -> Command {
     Command::new(env!("CARGO_BIN_EXE_rust-inspect-jsonl"))
@@ -28,9 +53,17 @@ fn run_stdin(input: &[u8], source: &str, args: &[&str]) -> Output {
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     thread::scope(|scope| {
-        let writer = scope.spawn(move || stdin.write_all(input));
+        let writer = scope.spawn(move || {
+            let result = stdin.write_all(input);
+            drop(stdin);
+            match result {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
+                Err(error) => panic!("failed writing test stdin: {error}"),
+            }
+        });
         let output = child.wait_with_output().unwrap();
-        writer.join().unwrap().unwrap();
+        writer.join().unwrap();
         output
     })
 }
@@ -102,7 +135,7 @@ fn codex_events_read_payloads_and_keep_usage_unaggregated() {
         "\n",
         r#"{"type":"event_msg","payload":{"type":"token_count","info":null}}"#,
     );
-    let events = records(&run_stdin(input.as_bytes(), "file:///dev/stdin", &[]), 0);
+    let events = records(&run_stdin(input.as_bytes(), "-", &[]), 0);
 
     assert_eq!(events[0]["Timestamp"], "2026-01-01T01:02:03Z");
     assert_eq!(events[0]["EventType"], "response_item");
@@ -131,23 +164,35 @@ fn codex_events_read_payloads_and_keep_usage_unaggregated() {
     assert_eq!(events[8], json!({"ParsedLines": 8, "SkippedLines": []}));
 }
 
+#[cfg(unix)]
+#[test]
+fn dev_stdin_url_streams_identical_records() {
+    let input = b"{\"type\":\"user\",\"content\":\"hi\"}\n";
+    let via_dash = records(&run_stdin(input, "-", &[]), 0);
+    let via_dev_stdin = records(&run_stdin(input, "file:///dev/stdin", &[]), 0);
+    assert_eq!(via_dash, via_dev_stdin);
+}
+
 #[test]
 fn file_input_recovers_from_bad_records_and_handles_large_lines() {
-    let tmpdir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let path = tmpdir.join(format!("synthetic-{}.jsonl", std::process::id()));
+    let temp = TempFile::new("synthetic");
+    let raw_path = temp.path().to_path_buf();
     let text = "語".repeat(100_000);
     {
-        fs::create_dir_all(tmpdir).unwrap();
-        let mut file = File::create(&path).unwrap();
+        let mut file = File::create(temp.path()).unwrap();
         file.write_all(b"{\"type\":\"user\"}\r\n\r\ninvalid\n\xff\n{\"type\":\n")
             .unwrap();
         write!(file, "{{\"type\":\"assistant\",\"content\":\"{text}\"}}").unwrap();
     }
     let output = inspect()
-        .args(["--session-log", &format!("file://{}", path.display())])
+        .args([
+            "--session-log",
+            &format!("file://{}", temp.path().display()),
+        ])
         .output()
         .unwrap();
-    fs::remove_file(path).unwrap();
+    drop(temp);
+    assert!(!raw_path.exists());
     let events = records(&output, 0);
 
     assert_eq!(events[0]["LineNumber"], 1);
@@ -288,6 +333,9 @@ fn cli_exit_codes_distinguish_help_parameters_and_unusable_input() {
     let output = inspect().args(["help", "extra"]).output().unwrap();
     assert_eq!(output.status.code(), Some(252));
 
+    let large_stdin_early_exit = run_stdin(&vec![b'{'; 128 * 1024], "-", &["--unknown"]);
+    assert_eq!(large_stdin_early_exit.status.code(), Some(252));
+
     let secret_file = format!("file://{}/Cargo.toml", env!("CARGO_MANIFEST_DIR"));
     let output_eq = format!("--output={secret_file}");
     for rejected in [
@@ -350,4 +398,200 @@ fn a_closed_output_pipe_exits_quietly() {
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn claude_sample_fixture_matches_expected_normalized_events() {
+    let fixture = format!(
+        "file://{}/tests/fixtures/claude-sample.jsonl",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let output = inspect()
+        .args(["--session-log", &fixture])
+        .output()
+        .unwrap();
+    let events = records(&output, 0);
+
+    let write_input =
+        r#"{"file_path":"/workspace/src/lib.rs","content":"pub mod session;\n"}"#.len();
+    let edit_input = r#"{"file_path":"src/lib.rs","old_string":"a","new_string":"b"}"#.len();
+    assert_eq!(
+        events,
+        vec![
+            json!({
+                "LineNumber": 1,
+                "Timestamp": "2026-03-01T10:00:00Z",
+                "EventType": "user",
+                "ToolName": null,
+                "Usage": {},
+                "Payload": {"Kind": "text", "Chars": 33}
+            }),
+            json!({
+                "LineNumber": 2,
+                "Timestamp": "2026-03-01T10:00:02Z",
+                "EventType": "assistant",
+                "ToolName": "Write",
+                "Usage": {
+                    "input_tokens": 120,
+                    "output_tokens": 38,
+                    "cache_read_input_tokens": 640
+                },
+                "Payload": {"Kind": "thinking", "Chars": 26 + write_input}
+            }),
+            json!({
+                "LineNumber": 3,
+                "Timestamp": "2026-03-01T10:00:03Z",
+                "EventType": "user",
+                "ToolName": "Write",
+                "Usage": {},
+                "Payload": {"Kind": "tool_result", "Chars": 14}
+            }),
+            json!({
+                "LineNumber": 4,
+                "Timestamp": "2026-03-01T10:00:05Z",
+                "EventType": "assistant",
+                "ToolName": "Edit",
+                "Usage": {"input_tokens": 140, "output_tokens": 22},
+                "Payload": {"Kind": "tool_use", "Chars": edit_input + 8}
+            }),
+            json!({
+                "ParsedLines": 4,
+                "SkippedLines": []
+            }),
+        ]
+    );
+}
+
+#[test]
+fn codex_sample_fixture_matches_expected_normalized_events() {
+    let fixture = format!(
+        "file://{}/tests/fixtures/codex-sample.jsonl",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let output = inspect()
+        .args(["--session-log", &fixture])
+        .output()
+        .unwrap();
+    let events = records(&output, 0);
+
+    let meta_chars = r#"{"id":"sess-demo-1","cwd":"/workspace"}"#.len();
+    let shell_chars = r#"{"type":"exec","command":["cargo","test"]}"#.len();
+    let web_chars = r#"{"type":"search","query":"rfc 8259"}"#.len();
+    let mcp_chars = r#"{"topic":"serde"}"#.len();
+    let token1_chars = r#"{"type":"token_count","info":{"total_token_usage":{"input_tokens":500,"output_tokens":90},"last_token_usage":{"input_tokens":210,"output_tokens":45}}}"#.len();
+    let token2_chars = r#"{"type":"token_count","info":{"total_token_usage":{"input_tokens":500},"last_token_usage":null}}"#.len();
+
+    assert_eq!(
+        events,
+        vec![
+            json!({
+                "LineNumber": 1,
+                "Timestamp": "2026-03-02T08:00:00Z",
+                "EventType": "session_meta",
+                "ToolName": null,
+                "Usage": {},
+                "Payload": {"Kind": "object", "Chars": meta_chars}
+            }),
+            json!({
+                "LineNumber": 2,
+                "Timestamp": "2026-03-02T08:00:01Z",
+                "EventType": "response_item",
+                "ToolName": null,
+                "Usage": {},
+                "Payload": {"Kind": "reasoning", "Chars": 13}
+            }),
+            json!({
+                "LineNumber": 3,
+                "Timestamp": "2026-03-02T08:00:02Z",
+                "EventType": "response_item",
+                "ToolName": "read_file",
+                "Usage": {},
+                "Payload": {"Kind": "function_call", "Chars": 21}
+            }),
+            json!({
+                "LineNumber": 4,
+                "Timestamp": "2026-03-02T08:00:03Z",
+                "EventType": "response_item",
+                "ToolName": "read_file",
+                "Usage": {},
+                "Payload": {"Kind": "function_call_output", "Chars": 23}
+            }),
+            json!({
+                "LineNumber": 5,
+                "Timestamp": "2026-03-02T08:00:04Z",
+                "EventType": "response_item",
+                "ToolName": "apply_patch",
+                "Usage": {},
+                "Payload": {"Kind": "custom_tool_call", "Chars": 15}
+            }),
+            json!({
+                "LineNumber": 6,
+                "Timestamp": "2026-03-02T08:00:05Z",
+                "EventType": "response_item",
+                "ToolName": "apply_patch",
+                "Usage": {},
+                "Payload": {"Kind": "custom_tool_call_output", "Chars": 5}
+            }),
+            json!({
+                "LineNumber": 7,
+                "Timestamp": "2026-03-02T08:00:06Z",
+                "EventType": "response_item",
+                "ToolName": "local_shell",
+                "Usage": {},
+                "Payload": {"Kind": "local_shell_call", "Chars": shell_chars}
+            }),
+            json!({
+                "LineNumber": 8,
+                "Timestamp": "2026-03-02T08:00:07Z",
+                "EventType": "response_item",
+                "ToolName": "local_shell",
+                "Usage": {},
+                "Payload": {"Kind": "local_shell_call_output", "Chars": 2}
+            }),
+            json!({
+                "LineNumber": 9,
+                "Timestamp": "2026-03-02T08:00:08Z",
+                "EventType": "response_item",
+                "ToolName": "web_search",
+                "Usage": {},
+                "Payload": {"Kind": "web_search_call", "Chars": web_chars}
+            }),
+            json!({
+                "LineNumber": 10,
+                "Timestamp": "2026-03-02T08:00:09Z",
+                "EventType": "response_item",
+                "ToolName": "docs_lookup",
+                "Usage": {},
+                "Payload": {"Kind": "mcp_tool_call", "Chars": mcp_chars}
+            }),
+            json!({
+                "LineNumber": 11,
+                "Timestamp": "2026-03-02T08:00:10Z",
+                "EventType": "response_item",
+                "ToolName": "docs_lookup",
+                "Usage": {},
+                "Payload": {"Kind": "mcp_tool_call_output", "Chars": 7}
+            }),
+            json!({
+                "LineNumber": 12,
+                "Timestamp": "2026-03-02T08:00:11Z",
+                "EventType": "event_msg",
+                "ToolName": null,
+                "Usage": {"input_tokens": 210, "output_tokens": 45},
+                "Payload": {"Kind": "token_count", "Chars": token1_chars}
+            }),
+            json!({
+                "LineNumber": 13,
+                "Timestamp": "2026-03-02T08:00:12Z",
+                "EventType": "event_msg",
+                "ToolName": null,
+                "Usage": {},
+                "Payload": {"Kind": "token_count", "Chars": token2_chars}
+            }),
+            json!({
+                "ParsedLines": 13,
+                "SkippedLines": []
+            }),
+        ]
+    );
 }

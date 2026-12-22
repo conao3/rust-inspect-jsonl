@@ -1,0 +1,13 @@
+{"type":"session_meta","timestamp":"2026-03-02T08:00:00Z","payload":{"id":"sess-demo-1","cwd":"/workspace"}}
+{"type":"response_item","timestamp":"2026-03-02T08:00:01Z","payload":{"type":"reasoning","content":null,"summary":[{"type":"summary_text","text":"Plan test run"}],"encrypted_content":"enc-demo-reasoning"}}
+{"type":"response_item","timestamp":"2026-03-02T08:00:02Z","payload":{"type":"function_call","name":"read_file","call_id":"call-fn-1","arguments":"{\"path\":\"Cargo.toml\"}"}}
+{"type":"response_item","timestamp":"2026-03-02T08:00:03Z","payload":{"type":"function_call_output","call_id":"call-fn-1","output":"[package]\nname = \"demo\""}}
+{"type":"response_item","timestamp":"2026-03-02T08:00:04Z","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"call-ct-1","input":"*** Begin Patch"}}
+{"type":"response_item","timestamp":"2026-03-02T08:00:05Z","payload":{"type":"custom_tool_call_output","call_id":"call-ct-1","output":"Done."}}
+{"type":"response_item","timestamp":"2026-03-02T08:00:06Z","payload":{"type":"local_shell_call","call_id":"call-sh-1","action":{"type":"exec","command":["cargo","test"]}}}
+{"type":"response_item","timestamp":"2026-03-02T08:00:07Z","payload":{"type":"local_shell_call_output","call_id":"call-sh-1","output":"ok"}}
+{"type":"response_item","timestamp":"2026-03-02T08:00:08Z","payload":{"type":"web_search_call","id":"ws-1","action":{"type":"search","query":"rfc 8259"}}}
+{"type":"response_item","timestamp":"2026-03-02T08:00:09Z","payload":{"type":"mcp_tool_call","name":"docs_lookup","call_id":"call-mcp-1","arguments":{"topic":"serde"}}}
+{"type":"response_item","timestamp":"2026-03-02T08:00:10Z","payload":{"type":"mcp_tool_call_output","call_id":"call-mcp-1","output":"matched"}}
+{"type":"event_msg","timestamp":"2026-03-02T08:00:11Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":500,"output_tokens":90},"last_token_usage":{"input_tokens":210,"output_tokens":45}}}}
+{"type":"event_msg","timestamp":"2026-03-02T08:00:12Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":500},"last_token_usage":null}}}
