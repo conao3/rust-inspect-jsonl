@@ -3,38 +3,38 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 
-use crate::error::{Result, other, target};
+use crate::error::{Result, other, target, write_stderr_line};
 
-#[derive(Serialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "PascalCase")]
 pub struct Summary {
     pub parsed_lines: u64,
     pub skipped_lines: Vec<SkippedLine>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct SkippedLine {
-    line_number: u64,
-    error: String,
+    pub line_number: u64,
+    pub error: String,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Event<'a> {
-    line_number: u64,
-    timestamp: Option<&'a str>,
-    event_type: Option<&'a str>,
-    tool_name: Option<String>,
-    usage: &'a Value,
-    payload: PayloadInfo<'a>,
+    pub line_number: u64,
+    pub timestamp: Option<&'a str>,
+    pub event_type: Option<&'a str>,
+    pub tool_name: Option<String>,
+    pub usage: &'a Value,
+    pub payload: PayloadInfo<'a>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "PascalCase")]
-struct PayloadInfo<'a> {
-    kind: &'a str,
-    chars: usize,
+pub struct PayloadInfo<'a> {
+    pub kind: &'a str,
+    pub chars: usize,
 }
 
 pub fn inspect(
@@ -88,7 +88,7 @@ pub fn inspect(
             }
             Err(error) => {
                 if debug {
-                    eprintln!("debug: skipped line {line_number}: {error}");
+                    write_stderr_line(format_args!("debug: skipped line {line_number}: {error}"));
                 }
                 summary
                     .skipped_lines

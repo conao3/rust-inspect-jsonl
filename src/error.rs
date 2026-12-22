@@ -1,6 +1,7 @@
 use std::fmt;
+use std::io::{self, Write};
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     Parameter(String),
     Target(String),
@@ -29,6 +30,8 @@ impl fmt::Display for Error {
     }
 }
 
+impl std::error::Error for Error {}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub fn parameter(message: impl Into<String>) -> Error {
@@ -41,4 +44,8 @@ pub fn target(message: impl Into<String>) -> Error {
 
 pub fn other(message: impl Into<String>) -> Error {
     Error::Other(message.into())
+}
+
+pub fn write_stderr_line(args: fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr(), "{args}");
 }

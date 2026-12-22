@@ -1,16 +1,13 @@
-mod error;
-mod grammar;
-mod output;
-mod session;
-
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde::Serialize;
 use serde_json::Value;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Cursor, LineWriter, Write};
+use std::path::Path;
 
-use error::{Result, other, parameter, target};
-use output::OutputFormat;
+use rust_inspect_jsonl::error::{Result, other, parameter, target, write_stderr_line};
+use rust_inspect_jsonl::output::{self, OutputFormat};
+use rust_inspect_jsonl::{grammar, session};
 
 const SESSION_LOG: &str = "session-log";
 
@@ -57,9 +54,9 @@ struct InspectSessionArgs {
 
 fn main() {
     let code = match run() {
-        Ok(()) => 0,
+        Ok(code) => code,
         Err(error) => {
-            eprintln!("error: {error}");
+            write_stderr_line(format_args!("error: {error}"));
             error.exit_code()
         }
     };
@@ -82,7 +79,12 @@ fn open_session_log(session_log: String) -> Result<Box<dyn BufRead>> {
                     "Error parsing parameter: Unable to load paramfile {session_log}: {error}"
                 ))
             })?;
-            if file.metadata().is_ok_and(|metadata| metadata.is_dir()) {
+            let metadata = file.metadata().map_err(|error| {
+                parameter(format!(
+                    "Error parsing parameter: Unable to load paramfile {session_log}: {error}"
+                ))
+            })?;
+            if metadata.is_dir() {
                 return Err(parameter(format!(
                     "Error parsing parameter: Unable to load paramfile {session_log}: path is a directory"
                 )));
@@ -93,7 +95,15 @@ fn open_session_log(session_log: String) -> Result<Box<dyn BufRead>> {
     }
 }
 
-fn run() -> Result<()> {
+fn looks_like_bare_file_path(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw != "-"
+        && !raw.starts_with("file://")
+        && !raw.contains(['\n', '\r'])
+        && Path::new(raw).exists()
+}
+
+fn run() -> Result<i32> {
     let mut root = Cli::command();
     root.build();
     let argv = grammar::prepare(&root, std::env::args_os().collect(), &[SESSION_LOG])?;
@@ -102,39 +112,61 @@ fn run() -> Result<()> {
         Err(error) => {
             let code = if error.use_stderr() { 252 } else { 0 };
             let _ = error.print();
-            std::process::exit(code);
+            return Ok(code);
         }
     };
 
     let Command::Session(SessionCommand::Inspect(args)) = cli.command;
+    let bare_file_hint =
+        looks_like_bare_file_path(&args.session_log).then(|| args.session_log.clone());
     let title = grammar::pascal_case("inspect-session");
     let reader = open_session_log(args.session_log)?;
     let mut out = LineWriter::new(io::stdout().lock());
-    let mut emit = |value: Value| -> Result<()> {
-        let line = output::render_line(&title, value, cli.output)?;
-        out.write_all(line.as_bytes()).or_else(broken_pipe)
+    let mut pipe_closed = false;
+
+    let stream_result = (|| -> Result<session::Summary> {
+        let mut write_line = |value: Value| -> Result<()> {
+            let line = output::render_line(&title, value, cli.output)?;
+            out.write_all(line.as_bytes()).map_err(|error| {
+                if error.kind() == io::ErrorKind::BrokenPipe {
+                    pipe_closed = true;
+                }
+                other(format!("failed to write the output: {error}"))
+            })
+        };
+        let mut summary = {
+            let mut emit_event = |event: session::Event<'_>| write_line(to_value(&event)?);
+            session::inspect(
+                reader,
+                (!args.summary_only).then_some(&mut emit_event),
+                cli.debug,
+            )?
+        };
+        write_line(to_value(&summary)?)?;
+        out.flush().map_err(|error| {
+            if error.kind() == io::ErrorKind::BrokenPipe {
+                pipe_closed = true;
+            }
+            other(format!("failed to write the output: {error}"))
+        })?;
+        Ok(std::mem::take(&mut summary))
+    })();
+
+    let summary = match stream_result {
+        Ok(summary) => summary,
+        Err(_) if pipe_closed => return Ok(0),
+        Err(error) => return Err(error),
     };
-    let mut emit_event = |event: session::Event<'_>| emit(to_value(&event)?);
-    let summary = session::inspect(
-        reader,
-        (!args.summary_only).then_some(&mut emit_event),
-        cli.debug,
-    )?;
-    let not_jsonl = summary.parsed_lines == 0 && !summary.skipped_lines.is_empty();
-    let skipped = summary.skipped_lines.len();
-    emit(to_value(&summary)?)?;
-    out.flush().or_else(broken_pipe)?;
-    if not_jsonl {
+
+    if summary.parsed_lines == 0 && !summary.skipped_lines.is_empty() {
+        let skipped = summary.skipped_lines.len();
+        let hint = match bare_file_hint {
+            Some(path) => format!(" (did you mean file://{path}?)"),
+            None => String::new(),
+        };
         return Err(target(format!(
-            "--session-log is not JSONL: none of its {skipped} non-empty lines is JSON"
+            "--session-log is not JSONL: none of its {skipped} non-empty lines is JSON{hint}"
         )));
     }
-    Ok(())
-}
-
-fn broken_pipe(error: io::Error) -> Result<()> {
-    if error.kind() == io::ErrorKind::BrokenPipe {
-        std::process::exit(0);
-    }
-    Err(other(format!("failed to write the output: {error}")))
+    Ok(0)
 }

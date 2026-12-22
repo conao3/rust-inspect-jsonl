@@ -287,6 +287,14 @@ fn cli_exit_codes_distinguish_help_parameters_and_unusable_input() {
     assert_eq!(output.status.code(), Some(252));
     let output = inspect().args(["--session-log", "help"]).output().unwrap();
     assert_eq!(records(&output, 254)[0]["SkippedLines"][0]["LineNumber"], 1);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("did you mean file://"));
+
+    let output = inspect()
+        .args(["--session-log", "Cargo.toml"])
+        .output()
+        .unwrap();
+    assert_eq!(records(&output, 254)[0]["SkippedLines"][0]["LineNumber"], 1);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("(did you mean file://Cargo.toml?)"));
 }
 
 #[test]
