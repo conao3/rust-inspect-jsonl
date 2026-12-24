@@ -28,7 +28,7 @@ pub fn render_line(title: &str, value: Value, format: OutputFormat) -> Result<St
             out = serde_json::to_string(&value).map_err(|error| other(error.to_string()))?;
             out.push('\n');
         }
-        OutputFormat::Text => text(&value, None, &mut out),
+        OutputFormat::Text => text(&value, &mut out),
         OutputFormat::Table => table(title, &value, &mut out),
     }
     Ok(out)
@@ -79,43 +79,48 @@ fn is_scalar(value: &Value) -> bool {
     !matches!(value, Value::Array(_) | Value::Object(_))
 }
 
-fn line(label: Option<&str>, values: Vec<String>, out: &mut String) {
-    let mut fields = Vec::new();
-    if let Some(label) = label {
-        fields.push(visible(&label.to_uppercase(), false));
+/// Renders a value as one text column, with nested values as compact JSON.
+fn column(value: &Value) -> String {
+    let nested = |value: &Value| {
+        if is_scalar(value) {
+            scalar(value)
+        } else {
+            value.to_string()
+        }
+    };
+    let joined = match value {
+        Value::Array(items) => items.iter().map(nested).collect::<Vec<_>>().join(","),
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, value)| format!("{key}={}", nested(value)))
+            .collect::<Vec<_>>()
+            .join(","),
+        value => return visible(&scalar(value), false),
+    };
+    if joined.is_empty() {
+        scalar(&Value::Null)
+    } else {
+        visible(&joined, false)
     }
-    fields.extend(values.iter().map(|value| visible(value, false)));
-    out.push_str(&fields.join("\t"));
-    out.push('\n');
 }
 
-fn text(value: &Value, label: Option<&str>, out: &mut String) {
-    match value {
-        Value::Object(map) => {
-            let scalars: Vec<String> = map
-                .values()
-                .filter(|value| is_scalar(value))
-                .map(scalar)
-                .collect();
-            if !scalars.is_empty() {
-                line(label, scalars, out);
-            }
-            for (key, value) in map.iter().filter(|(_, value)| !is_scalar(value)) {
-                text(value, Some(key), out);
-            }
-        }
-        Value::Array(items) if items.iter().all(is_scalar) => {
-            if !items.is_empty() {
-                line(label, items.iter().map(scalar).collect(), out);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                text(item, label, out);
-            }
-        }
-        value => line(label, vec![scalar(value)], out),
-    }
+/// Writes one line per record. A record type always has the same columns: its
+/// fields in order, with the fields of `Payload` in place of `Payload`.
+fn text(value: &Value, out: &mut String) {
+    let columns = match value {
+        Value::Object(map) => map
+            .iter()
+            .flat_map(|(key, value)| match value {
+                Value::Object(payload) if key == "Payload" => {
+                    payload.values().map(column).collect()
+                }
+                value => vec![column(value)],
+            })
+            .collect(),
+        value => vec![column(value)],
+    };
+    out.push_str(&columns.join("\t"));
+    out.push('\n');
 }
 
 fn cell_lines(value: &Value) -> Vec<String> {
@@ -181,7 +186,7 @@ fn table(title: &str, value: &Value, out: &mut String) {
                 out.push_str(&border);
             }
             for (key, value) in map.iter().filter(|(_, value)| match value {
-                Value::Object(_) => true,
+                Value::Object(map) => !map.is_empty(),
                 Value::Array(items) => !items.iter().all(is_scalar),
                 _ => false,
             }) {
@@ -218,19 +223,43 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn text_puts_scalars_on_one_line_and_lists_under_their_key() {
-        let value = json!({
-            "LineNumber": 1,
-            "EventType": "assistant",
-            "SkippedLines": [{"LineNumber": 2, "Error": "eof"}],
-            "UsageKeys": ["input_tokens", "output_tokens"],
-        });
+    fn text_keeps_one_line_with_fixed_columns_per_record() {
         let mut out = String::new();
-        text(&value, None, &mut out);
+        for value in [
+            json!({
+                "LineNumber": 1,
+                "ToolNames": ["Read", "Write"],
+                "Usage": {"input_tokens": 3, "cache": {"hit": 1}},
+                "Payload": {"Kind": "tool_use", "Kinds": ["tool_use", "tool_use"], "Chars": 5},
+            }),
+            json!({
+                "LineNumber": 2,
+                "ToolNames": [],
+                "Usage": {},
+                "Payload": {"Kind": "text", "Kinds": ["text"], "Chars": 0},
+            }),
+        ] {
+            text(&value, &mut out);
+        }
         assert_eq!(
             out,
-            "1\tassistant\nSKIPPEDLINES\t2\teof\nUSAGEKEYS\tinput_tokens\toutput_tokens\n"
+            concat!(
+                "1\tRead,Write\tinput_tokens=3,cache={\"hit\":1}\ttool_use\ttool_use,tool_use\t5\n",
+                "2\tNone\tNone\ttext\ttext\t0\n",
+            )
         );
+    }
+
+    #[test]
+    fn table_omits_the_box_of_an_empty_nested_object() {
+        let mut out = String::new();
+        table(
+            "InspectSession",
+            &json!({"LineNumber": 1, "Usage": {}}),
+            &mut out,
+        );
+        assert!(out.contains("LineNumber"));
+        assert!(!out.contains("Usage"), "{out}");
     }
 
     #[test]

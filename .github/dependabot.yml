@@ -1,0 +1,11 @@
+version: 2
+updates:
+  # GitHub Actions versions are pinned by .github/workflows/actions.lock, which
+  # only `gh actions-lock` can regenerate, so they are updated by hand.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        patterns: ['*']

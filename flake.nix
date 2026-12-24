@@ -12,6 +12,31 @@
         "aarch64-darwin"
       ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
+      treefmtFor =
+        pkgs:
+        pkgs.treefmt.withConfig {
+          runtimeInputs = [
+            pkgs.nixfmt
+            pkgs.rustfmt
+          ];
+          settings = {
+            tree-root-file = "flake.nix";
+            formatter = {
+              nixfmt = {
+                command = "nixfmt";
+                includes = [ "*.nix" ];
+              };
+              rustfmt = {
+                command = "rustfmt";
+                options = [
+                  "--edition"
+                  cargoToml.package.edition
+                ];
+                includes = [ "*.rs" ];
+              };
+            };
+          };
+        };
       cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
     in
     {
@@ -31,9 +56,22 @@
         }
       );
 
-      checks = forAllSystems (system: {
-        default = self.packages.${system}.default;
-      });
+      checks = forAllSystems (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+        in
+        {
+          default = self.packages.${system}.default;
+          formatting = pkgs.runCommand "check-formatting" { nativeBuildInputs = [ (treefmtFor pkgs) ]; } ''
+            cp -r ${pkgs.lib.cleanSource ./.} source
+            chmod -R u+w source
+            cd source
+            treefmt --ci --walk filesystem
+            touch $out
+          '';
+        }
+      );
 
       devShells = forAllSystems (
         system:
@@ -44,6 +82,7 @@
           default = pkgs.mkShell {
             packages = with pkgs; [
               cargo
+              cargo-deny
               clippy
               gnumake
               rust-analyzer
@@ -60,8 +99,8 @@
           pkgs = nixpkgs.legacyPackages.${system};
         in
         pkgs.writeShellApplication {
-          name = "nixfmt-wrapper";
-          runtimeInputs = [ pkgs.nixfmt-tree ];
+          name = "treefmt-wrapper";
+          runtimeInputs = [ (treefmtFor pkgs) ];
           text = ''
             args=()
             for arg in "$@"; do

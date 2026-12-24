@@ -102,18 +102,23 @@ fn inline_claude_calls_and_results_are_paired_by_id() {
     assert_eq!(
         events[0],
         json!({
+            "Record": "event",
             "LineNumber": 1,
             "Timestamp": "2026-02-27T09:36:33Z",
+            "Dialect": "claude",
             "EventType": "assistant",
-            "ToolName": "Read",
+            "ToolName": "Read", "ToolNames": ["Read", "Write"],
             "Usage": {"output_tokens": 45},
-            "Payload": {"Kind": "tool_use", "Chars": 5}
+            "Payload": {"Kind": "tool_use", "Kinds": ["tool_use", "tool_use"], "Chars": 5}
         })
     );
     assert_eq!(events[1]["ToolName"], "Write");
-    assert_eq!(events[2]["ToolName"], "Read");
-    assert_eq!(events[3]["ToolName"], Value::Null);
-    assert_eq!(events[4], json!({"ParsedLines": 4, "SkippedLines": []}));
+    assert_eq!(events[2]["ToolNames"], json!(["Write", "Read"]));
+    assert_eq!(events[3]["ToolName"], "Read");
+    assert_eq!(
+        events[4],
+        json!({"Record": "summary", "SchemaVersion": 1, "ParsedLines": 4, "SkippedCount": 0, "SkippedLines": []})
+    );
 }
 
 #[test]
@@ -142,26 +147,29 @@ fn codex_events_read_payloads_and_keep_usage_unaggregated() {
     assert_eq!(events[0]["ToolName"], "search");
     assert_eq!(
         events[0]["Payload"],
-        json!({"Kind": "function_call", "Chars": 2})
+        json!({"Kind": "function_call", "Kinds": ["function_call"], "Chars": 2})
     );
     assert_eq!(
         events[1]["Payload"],
-        json!({"Kind": "custom_tool_call", "Chars": 2})
+        json!({"Kind": "custom_tool_call", "Kinds": ["custom_tool_call"], "Chars": 2})
     );
     assert_eq!(events[2]["ToolName"], Value::Null);
     assert_eq!(events[3]["ToolName"], "echo");
     assert_eq!(events[4]["ToolName"], "search");
     assert_eq!(
         events[4]["Payload"],
-        json!({"Kind": "function_call_output", "Chars": 3})
+        json!({"Kind": "function_call_output", "Kinds": ["function_call_output"], "Chars": 3})
     );
     assert_eq!(
         events[5]["Payload"],
-        json!({"Kind": "input_text", "Chars": 2})
+        json!({"Kind": "input_text", "Kinds": ["input_text"], "Chars": 2})
     );
     assert_eq!(events[6]["Usage"], json!({"input_tokens": u64::MAX}));
     assert_eq!(events[7]["Usage"], json!({}));
-    assert_eq!(events[8], json!({"ParsedLines": 8, "SkippedLines": []}));
+    assert_eq!(
+        events[8],
+        json!({"Record": "summary", "SchemaVersion": 1, "ParsedLines": 8, "SkippedCount": 0, "SkippedLines": []})
+    );
 }
 
 #[cfg(unix)]
@@ -199,7 +207,7 @@ fn file_input_recovers_from_bad_records_and_handles_large_lines() {
     assert_eq!(events[1]["LineNumber"], 6);
     assert_eq!(
         events[1]["Payload"],
-        json!({"Kind": "text", "Chars": 100_000})
+        json!({"Kind": "text", "Kinds": ["text"], "Chars": 100_000})
     );
     assert_eq!(events[2]["ParsedLines"], 2);
     let skipped = events[2]["SkippedLines"].as_array().unwrap();
@@ -263,10 +271,15 @@ fn summary_only_preserves_counts_and_exit_status() {
     assert!(
         String::from_utf8(malformed.stderr)
             .unwrap()
-            .contains("none of its 2 non-empty lines is JSON")
+            .contains("none of its 2 non-empty lines is a JSON object")
     );
     let summary = records(&run_stdin(b"\n", "-", &["--summary-only"]), 0);
-    assert_eq!(summary, [json!({"ParsedLines": 0, "SkippedLines": []})]);
+    assert_eq!(
+        summary,
+        [
+            json!({"Record": "summary", "SchemaVersion": 1, "ParsedLines": 0, "SkippedCount": 0, "SkippedLines": []})
+        ]
+    );
 }
 
 #[test]
@@ -419,44 +432,51 @@ fn claude_sample_fixture_matches_expected_normalized_events() {
         events,
         vec![
             json!({
+                "Record": "event",
                 "LineNumber": 1,
                 "Timestamp": "2026-03-01T10:00:00Z",
+                "Dialect": "claude",
                 "EventType": "user",
-                "ToolName": null,
+                "ToolName": null, "ToolNames": [],
                 "Usage": {},
-                "Payload": {"Kind": "text", "Chars": 33}
+                "Payload": {"Kind": "text", "Kinds": ["text"], "Chars": 33}
             }),
             json!({
+                "Record": "event",
                 "LineNumber": 2,
                 "Timestamp": "2026-03-01T10:00:02Z",
+                "Dialect": "claude",
                 "EventType": "assistant",
-                "ToolName": "Write",
+                "ToolName": "Write", "ToolNames": ["Write"],
                 "Usage": {
                     "input_tokens": 120,
                     "output_tokens": 38,
                     "cache_read_input_tokens": 640
                 },
-                "Payload": {"Kind": "thinking", "Chars": 26 + write_input}
+                "Payload": {"Kind": "thinking", "Kinds": ["thinking", "redacted_thinking", "tool_use"], "Chars": 26 + write_input}
             }),
             json!({
+                "Record": "event",
                 "LineNumber": 3,
                 "Timestamp": "2026-03-01T10:00:03Z",
+                "Dialect": "claude",
                 "EventType": "user",
-                "ToolName": "Write",
+                "ToolName": "Write", "ToolNames": ["Write"],
                 "Usage": {},
-                "Payload": {"Kind": "tool_result", "Chars": 14}
+                "Payload": {"Kind": "tool_result", "Kinds": ["tool_result"], "Chars": 14}
             }),
             json!({
+                "Record": "event",
                 "LineNumber": 4,
                 "Timestamp": "2026-03-01T10:00:05Z",
+                "Dialect": "claude",
                 "EventType": "assistant",
-                "ToolName": "Edit",
+                "ToolName": "Edit", "ToolNames": ["Edit"],
                 "Usage": {"input_tokens": 140, "output_tokens": 22},
-                "Payload": {"Kind": "tool_use", "Chars": edit_input + 8}
+                "Payload": {"Kind": "tool_use", "Kinds": ["tool_use", "text"], "Chars": edit_input + 8}
             }),
             json!({
-                "ParsedLines": 4,
-                "SkippedLines": []
+                "Record": "summary", "SchemaVersion": 1, "ParsedLines": 4, "SkippedCount": 0, "SkippedLines": []
             }),
         ]
     );
@@ -485,113 +505,448 @@ fn codex_sample_fixture_matches_expected_normalized_events() {
         events,
         vec![
             json!({
+                "Record": "event",
                 "LineNumber": 1,
                 "Timestamp": "2026-03-02T08:00:00Z",
+                "Dialect": "codex",
                 "EventType": "session_meta",
-                "ToolName": null,
+                "ToolName": null, "ToolNames": [],
                 "Usage": {},
-                "Payload": {"Kind": "object", "Chars": meta_chars}
+                "Payload": {"Kind": "object", "Kinds": ["object"], "Chars": meta_chars}
             }),
             json!({
+                "Record": "event",
                 "LineNumber": 2,
                 "Timestamp": "2026-03-02T08:00:01Z",
+                "Dialect": "codex",
                 "EventType": "response_item",
-                "ToolName": null,
+                "ToolName": null, "ToolNames": [],
                 "Usage": {},
-                "Payload": {"Kind": "reasoning", "Chars": 13}
+                "Payload": {"Kind": "reasoning", "Kinds": ["reasoning"], "Chars": 13}
             }),
             json!({
+                "Record": "event",
                 "LineNumber": 3,
                 "Timestamp": "2026-03-02T08:00:02Z",
+                "Dialect": "codex",
                 "EventType": "response_item",
-                "ToolName": "read_file",
+                "ToolName": "read_file", "ToolNames": ["read_file"],
                 "Usage": {},
-                "Payload": {"Kind": "function_call", "Chars": 21}
+                "Payload": {"Kind": "function_call", "Kinds": ["function_call"], "Chars": 21}
             }),
             json!({
+                "Record": "event",
                 "LineNumber": 4,
                 "Timestamp": "2026-03-02T08:00:03Z",
+                "Dialect": "codex",
                 "EventType": "response_item",
-                "ToolName": "read_file",
+                "ToolName": "read_file", "ToolNames": ["read_file"],
                 "Usage": {},
-                "Payload": {"Kind": "function_call_output", "Chars": 23}
+                "Payload": {"Kind": "function_call_output", "Kinds": ["function_call_output"], "Chars": 23}
             }),
             json!({
+                "Record": "event",
                 "LineNumber": 5,
                 "Timestamp": "2026-03-02T08:00:04Z",
+                "Dialect": "codex",
                 "EventType": "response_item",
-                "ToolName": "apply_patch",
+                "ToolName": "apply_patch", "ToolNames": ["apply_patch"],
                 "Usage": {},
-                "Payload": {"Kind": "custom_tool_call", "Chars": 15}
+                "Payload": {"Kind": "custom_tool_call", "Kinds": ["custom_tool_call"], "Chars": 15}
             }),
             json!({
+                "Record": "event",
                 "LineNumber": 6,
                 "Timestamp": "2026-03-02T08:00:05Z",
+                "Dialect": "codex",
                 "EventType": "response_item",
-                "ToolName": "apply_patch",
+                "ToolName": "apply_patch", "ToolNames": ["apply_patch"],
                 "Usage": {},
-                "Payload": {"Kind": "custom_tool_call_output", "Chars": 5}
+                "Payload": {"Kind": "custom_tool_call_output", "Kinds": ["custom_tool_call_output"], "Chars": 5}
             }),
             json!({
+                "Record": "event",
                 "LineNumber": 7,
                 "Timestamp": "2026-03-02T08:00:06Z",
+                "Dialect": "codex",
                 "EventType": "response_item",
-                "ToolName": "local_shell",
+                "ToolName": "local_shell", "ToolNames": ["local_shell"],
                 "Usage": {},
-                "Payload": {"Kind": "local_shell_call", "Chars": shell_chars}
+                "Payload": {"Kind": "local_shell_call", "Kinds": ["local_shell_call"], "Chars": shell_chars}
             }),
             json!({
+                "Record": "event",
                 "LineNumber": 8,
                 "Timestamp": "2026-03-02T08:00:07Z",
+                "Dialect": "codex",
                 "EventType": "response_item",
-                "ToolName": "local_shell",
+                "ToolName": "local_shell", "ToolNames": ["local_shell"],
                 "Usage": {},
-                "Payload": {"Kind": "local_shell_call_output", "Chars": 2}
+                "Payload": {"Kind": "local_shell_call_output", "Kinds": ["local_shell_call_output"], "Chars": 2}
             }),
             json!({
+                "Record": "event",
                 "LineNumber": 9,
                 "Timestamp": "2026-03-02T08:00:08Z",
+                "Dialect": "codex",
                 "EventType": "response_item",
-                "ToolName": "web_search",
+                "ToolName": "web_search", "ToolNames": ["web_search"],
                 "Usage": {},
-                "Payload": {"Kind": "web_search_call", "Chars": web_chars}
+                "Payload": {"Kind": "web_search_call", "Kinds": ["web_search_call"], "Chars": web_chars}
             }),
             json!({
+                "Record": "event",
                 "LineNumber": 10,
                 "Timestamp": "2026-03-02T08:00:09Z",
+                "Dialect": "codex",
                 "EventType": "response_item",
-                "ToolName": "docs_lookup",
+                "ToolName": "docs_lookup", "ToolNames": ["docs_lookup"],
                 "Usage": {},
-                "Payload": {"Kind": "mcp_tool_call", "Chars": mcp_chars}
+                "Payload": {"Kind": "mcp_tool_call", "Kinds": ["mcp_tool_call"], "Chars": mcp_chars}
             }),
             json!({
+                "Record": "event",
                 "LineNumber": 11,
                 "Timestamp": "2026-03-02T08:00:10Z",
+                "Dialect": "codex",
                 "EventType": "response_item",
-                "ToolName": "docs_lookup",
+                "ToolName": "docs_lookup", "ToolNames": ["docs_lookup"],
                 "Usage": {},
-                "Payload": {"Kind": "mcp_tool_call_output", "Chars": 7}
+                "Payload": {"Kind": "mcp_tool_call_output", "Kinds": ["mcp_tool_call_output"], "Chars": 7}
             }),
             json!({
+                "Record": "event",
                 "LineNumber": 12,
                 "Timestamp": "2026-03-02T08:00:11Z",
+                "Dialect": "codex",
                 "EventType": "event_msg",
-                "ToolName": null,
+                "ToolName": null, "ToolNames": [],
                 "Usage": {"input_tokens": 210, "output_tokens": 45},
-                "Payload": {"Kind": "token_count", "Chars": token1_chars}
+                "Payload": {"Kind": "token_count", "Kinds": ["token_count"], "Chars": token1_chars}
             }),
             json!({
+                "Record": "event",
                 "LineNumber": 13,
                 "Timestamp": "2026-03-02T08:00:12Z",
+                "Dialect": "codex",
                 "EventType": "event_msg",
-                "ToolName": null,
+                "ToolName": null, "ToolNames": [],
                 "Usage": {},
-                "Payload": {"Kind": "token_count", "Chars": token2_chars}
+                "Payload": {"Kind": "token_count", "Kinds": ["token_count"], "Chars": token2_chars}
             }),
             json!({
-                "ParsedLines": 13,
-                "SkippedLines": []
+                "Record": "summary", "SchemaVersion": 1, "ParsedLines": 13, "SkippedCount": 0, "SkippedLines": []
             }),
         ]
+    );
+}
+
+fn fixture(name: &str) -> String {
+    format!(
+        "file://{}/tests/fixtures/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    )
+}
+
+fn session(args: &[&str]) -> Output {
+    binary().arg("session").args(args).output().unwrap()
+}
+
+#[test]
+fn non_object_lines_are_skipped_and_numeric_timestamps_pass_through() {
+    let output = run_stdin(b"1\n\"x\"\n[{}]\nnull\n", "-", &[]);
+    let summary = &records(&output, 254)[0];
+    assert_eq!(summary["ParsedLines"], 0);
+    assert_eq!(summary["SkippedCount"], 4);
+    assert_eq!(summary["SkippedLines"][3]["Error"], "not a JSON object");
+
+    let input = b"{\"timestamp\":1700000000}\n{\"timestamp\":true,\"created_at\":\"later\"}\n";
+    let events = records(&run_stdin(input, "-", &[]), 0);
+    assert_eq!(events[0]["Timestamp"], json!(1_700_000_000));
+    assert_eq!(events[1]["Timestamp"], "later");
+}
+
+#[test]
+fn strict_changes_only_the_exit_code_and_boolean_flags_can_be_negated() {
+    let input = b"{\"type\":\"user\"}\ninvalid\n";
+    let lenient = records(&run_stdin(input, "-", &[]), 0);
+    let strict = run_stdin(input, "-", &["--strict"]);
+    assert_eq!(records(&strict, 254), lenient);
+    assert!(String::from_utf8_lossy(&strict.stderr).contains("1 skipped line"));
+    records(&run_stdin(b"{}\n", "-", &["--strict"]), 0);
+
+    let negated = run_stdin(input, "-", &["--strict", "--no-strict"]);
+    assert_eq!(records(&negated, 0), lenient);
+    let negated = run_stdin(input, "-", &["--summary-only", "--no-summary-only"]);
+    assert_eq!(records(&negated, 0), lenient);
+    let restored = run_stdin(input, "-", &["--no-summary-only", "--summary-only"]);
+    assert_eq!(records(&restored, 0), lenient[1..]);
+
+    let output = binary()
+        .args(["--debug", "session", "inspect-session", "--no-debug"])
+        .args(["--session-log", "{}\ninvalid"])
+        .output()
+        .unwrap();
+    records(&output, 0);
+    assert!(output.stderr.is_empty());
+    let output = binary()
+        .args(["--no-debug", "session", "inspect-session", "--debug"])
+        .args(["--session-log", "{}\ninvalid"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("debug: skipped line 2:"));
+}
+
+#[test]
+fn line_limit_is_validated_and_applied() {
+    let input = b"{\"type\":\"user\"}\n{}\n";
+    let events = records(&run_stdin(input, "-", &["--max-line-bytes", "4"]), 0);
+    assert_eq!(events[0]["LineNumber"], 2);
+    assert_eq!(
+        events[1]["SkippedLines"],
+        json!([{"LineNumber": 1, "Error": "line exceeds 4 bytes"}])
+    );
+    for invalid in ["0", "-1", "many"] {
+        let output = run_stdin(input, "-", &[&format!("--max-line-bytes={invalid}")]);
+        assert_eq!(output.status.code(), Some(252), "{invalid}");
+    }
+}
+
+#[test]
+fn text_output_has_one_line_per_record_with_fixed_columns() {
+    let output = session(&[
+        "inspect-session",
+        "--session-log",
+        &fixture("codex-sample.jsonl"),
+        "--output",
+        "text",
+    ]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 14);
+    assert!(
+        lines[..13]
+            .iter()
+            .all(|line| line.split('\t').count() == 11)
+    );
+    assert_eq!(
+        lines[2],
+        "event\t3\t2026-03-02T08:00:02Z\tcodex\tresponse_item\tread_file\tread_file\tNone\tfunction_call\tfunction_call\t21"
+    );
+    assert_eq!(lines[13], "summary\t1\t13\t0\tNone");
+}
+
+#[test]
+fn table_output_titles_the_summary_and_omits_empty_usage() {
+    let output = run_stdin(b"{\"type\":\"user\"}\n", "-", &["--output", "table"]);
+    let table = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(table.matches("InspectSession").count(), 1);
+    assert_eq!(table.matches(" Summary ").count(), 1);
+    assert!(!table.contains("Usage"), "{table}");
+}
+
+#[test]
+fn summarize_session_counts_each_request_usage_once() {
+    let output = session(&[
+        "summarize-session",
+        "--session-log",
+        &fixture("claude-sample.jsonl"),
+    ]);
+    let report = records(&output, 0);
+    assert_eq!(
+        report[0],
+        json!({
+            "Record": "session",
+            "FirstTimestamp": "2026-03-01T10:00:00Z",
+            "LastTimestamp": "2026-03-01T10:00:05Z",
+            "DurationMs": 5000,
+            "PayloadChars": 209,
+            "Dialects": {"claude": 4},
+            "EventTypes": {"user": 2, "assistant": 2},
+            "Tools": [
+                {"ToolName": "Write", "CallCount": 1, "ResultCount": 1},
+                {"ToolName": "Edit", "CallCount": 1, "ResultCount": 0}
+            ],
+            "UsageTotals": {
+                "input_tokens": 260,
+                "output_tokens": 60,
+                "cache_read_input_tokens": 640
+            }
+        })
+    );
+    assert_eq!(report[1]["ParsedLines"], 4);
+
+    let input = concat!(
+        r#"{"message":{"id":"msg-1","usage":{"output_tokens":3}}}"#,
+        "\n",
+        r#"{"message":{"id":"msg-1","usage":{"output_tokens":8}}}"#,
+        "\n",
+        r#"{"payload":{"type":"token_count","info":{"total_token_usage":{"output_tokens":5},"last_token_usage":{"output_tokens":5}}}}"#,
+        "\n",
+        r#"{"payload":{"type":"token_count","info":{"total_token_usage":{"output_tokens":5},"last_token_usage":{"output_tokens":5}}}}"#,
+    );
+    let report = records(&session(&["summarize-session", "--session-log", input]), 0);
+    assert_eq!(report[0]["UsageTotals"], json!({"output_tokens": 13}));
+    assert_eq!(report[0]["DurationMs"], Value::Null);
+}
+
+#[test]
+fn list_top_commands_rank_by_usage_and_payload_size() {
+    let input = concat!(
+        r#"{"type":"assistant","message":{"id":"a","content":"four","usage":{"output_tokens":5}}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"id":"b","content":"longest","usage":{"output_tokens":9}}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"id":"b","content":"same","usage":{"output_tokens":9}}}"#,
+        "\n",
+        r#"{"type":"user","message":{"content":"none"}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"id":"c","content":"x","usage":{"output_tokens":5,"input_tokens":1}}}"#,
+    );
+    let ranks = |args: &[&str]| -> Vec<(u64, u64)> {
+        let output = session(&[args, &["--session-log", input]].concat());
+        let mut ranked = records(&output, 0);
+        let summary = ranked.pop().unwrap();
+        assert_eq!(summary["Record"], "summary");
+        assert_eq!(summary["ParsedLines"], 5);
+        ranked
+            .iter()
+            .map(|r| {
+                (
+                    r["Rank"].as_u64().unwrap(),
+                    r["LineNumber"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(ranks(&["list-top-events"]), [(1, 2), (2, 1), (3, 5)]);
+    assert_eq!(
+        ranks(&["list-top-events", "--max-items", "2"]),
+        [(1, 2), (2, 1)]
+    );
+    assert_eq!(
+        ranks(&["list-top-events", "--usage-key", "input_tokens"]),
+        [(1, 5)]
+    );
+    assert_eq!(
+        ranks(&["list-top-payloads", "--max-items=3"]),
+        [(1, 2), (2, 1), (3, 3)]
+    );
+    let invalid = session(&[
+        "list-top-events",
+        "--session-log",
+        input,
+        "--max-items",
+        "0",
+    ]);
+    assert_eq!(invalid.status.code(), Some(252));
+}
+
+#[test]
+fn get_timeline_reports_elapsed_and_delta_milliseconds() {
+    let input = concat!(
+        "{\"type\":\"summary\"}\n",
+        "{\"timestamp\":\"2026-03-01T10:00:00Z\"}\n",
+        "{\"timestamp\":\"unparseable\"}\n",
+        "{\"timestamp\":\"2026-03-01T10:00:02.500Z\"}\n",
+        "{\"timestamp\":\"2026-03-01T10:00:01Z\"}\n",
+    );
+    let entries = records(&session(&["get-timeline", "--session-log", input]), 0);
+    let times: Vec<Value> = entries[..5]
+        .iter()
+        .map(|entry| json!([entry["ElapsedMs"], entry["DeltaMs"]]))
+        .collect();
+    assert_eq!(
+        times,
+        [
+            json!([null, null]),
+            json!([0, null]),
+            json!([null, null]),
+            json!([2500, 2500]),
+            json!([1000, -1500])
+        ]
+    );
+    assert_eq!(entries[0]["Record"], "timeline");
+    assert_eq!(entries[5]["Record"], "summary");
+}
+
+#[test]
+fn merge_sessions_orders_events_by_time_and_labels_each_source() {
+    let claude = fixture("claude-sample.jsonl");
+    let inline = concat!(
+        "{\"timestamp\":\"2026-03-01T10:00:01Z\"}\n",
+        "invalid\n",
+        "{\"timestamp\":\"2026-03-01T19:00:04+09:00\"}"
+    );
+    let args = ["merge-sessions", "--session-logs", &claude, inline];
+    let merged = records(&session(&args), 0);
+    let order: Vec<(&str, u64)> = merged[..6]
+        .iter()
+        .map(|event| {
+            (
+                event["Source"].as_str().unwrap(),
+                event["LineNumber"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    let claude_label = claude.as_str();
+    assert_eq!(
+        order,
+        [
+            (claude_label, 1),
+            ("inline-2", 1),
+            (claude_label, 2),
+            (claude_label, 3),
+            ("inline-2", 3),
+            (claude_label, 4),
+        ]
+    );
+    assert_eq!(merged[6]["Source"], claude_label);
+    assert_eq!(merged[7]["Source"], "inline-2");
+    assert_eq!(merged[7]["SkippedCount"], 1);
+
+    let unusable = session(&["merge-sessions", "--session-logs", &claude, "invalid"]);
+    assert_eq!(records(&unusable, 254).len(), 6);
+    assert!(String::from_utf8_lossy(&unusable.stderr).contains("--session-logs inline-2"));
+    let twice = session(&["merge-sessions", "--session-logs", "-", "file:///dev/stdin"]);
+    assert_eq!(twice.status.code(), Some(252));
+}
+
+#[test]
+fn redact_hides_names_strings_and_paths_consistently() {
+    let input = concat!(
+        r#"{"type":"assistant","message":{"usage":{"output_tokens":4,"tier":"private-tier"},"content":[{"type":"tool_use","id":"1","name":"mcp__private__read","input":{}},{"type":"tool_use","id":"2","name":"mcp__private__write","input":{}}]}}"#,
+        "\n",
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"2","content":"ok"}]}}"#,
+    );
+    let temp = TempFile::new("private-path");
+    fs::write(temp.path(), input).unwrap();
+    let source = format!("file://{}", temp.path().display());
+    for args in [
+        &["inspect-session", "--session-log", &source][..],
+        &["summarize-session", "--session-log", &source],
+        &["list-top-events", "--session-log", &source],
+        &["get-timeline", "--session-log", &source],
+        &["list-top-payloads", "--session-log", &source],
+        &["merge-sessions", "--session-logs", &source],
+    ] {
+        let visible = session(args);
+        assert!(
+            String::from_utf8_lossy(&visible.stdout).contains("private"),
+            "{args:?}"
+        );
+        let redacted = session(&[args, &["--redact"]].concat());
+        records(&redacted, 0);
+        assert!(
+            !String::from_utf8_lossy(&redacted.stdout).contains("private"),
+            "{args:?}"
+        );
+    }
+    let events = records(&run_stdin(input.as_bytes(), "-", &["--redact"]), 0);
+    assert_eq!(events[0]["ToolNames"], json!(["tool-1", "tool-2"]));
+    assert_eq!(events[1]["ToolName"], "tool-2");
+    assert_eq!(
+        events[0]["Usage"],
+        json!({"output_tokens": 4, "tier": "[REDACTED]"})
     );
 }

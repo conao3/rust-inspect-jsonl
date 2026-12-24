@@ -1,17 +1,64 @@
 use serde::Serialize;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::borrow::Cow;
 use std::io::{self, BufRead, Write};
 
+use crate::bounded::BoundedMap;
 use crate::error::{Result, other, target, write_stderr_line};
 
 const MAX_RETAINED_BUFFER_CAPACITY: usize = 64 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+const MAX_SKIPPED_LINES: usize = 1000;
+const MAX_PENDING_CALLS: usize = 16_384;
+const MAX_COMPLETED_CALLS: usize = 1024;
+/// Longer IDs and names are not remembered for matching later records.
+const MAX_TRACKED_TEXT_BYTES: usize = 1024;
+
+/// Version of the output record schema, independent of the crate version.
+pub const SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_MAX_LINE_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    /// Longest accepted line, excluding its newline. Longer lines are skipped.
+    pub max_line_bytes: u64,
+    /// Report each skipped line on stderr.
+    pub debug: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            debug: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Summary {
+    pub record: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub schema_version: u32,
     pub parsed_lines: u64,
+    pub skipped_count: u64,
+    /// The first skipped lines; `skipped_count` covers all of them.
     pub skipped_lines: Vec<SkippedLine>,
+}
+
+impl Default for Summary {
+    fn default() -> Self {
+        Self {
+            record: "summary",
+            source: None,
+            schema_version: SCHEMA_VERSION,
+            parsed_lines: 0,
+            skipped_count: 0,
+            skipped_lines: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -21,21 +68,64 @@ pub struct SkippedLine {
     pub error: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Dialect {
+    Claude,
+    Codex,
+    Unknown,
+}
+
+impl Dialect {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolRole {
+    Call,
+    Result,
+    /// A record that names a tool without being a call or a result.
+    Mention,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolUse {
+    pub role: ToolRole,
+    pub name: String,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Event<'a> {
+    pub record: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     pub line_number: u64,
-    pub timestamp: Option<&'a str>,
+    pub timestamp: Option<&'a Value>,
+    pub dialect: Dialect,
     pub event_type: Option<&'a str>,
     pub tool_name: Option<String>,
-    pub usage: &'a Map<String, Value>,
+    pub tool_names: Vec<String>,
+    pub usage: Cow<'a, Map<String, Value>>,
     pub payload: PayloadInfo<'a>,
+    #[serde(skip)]
+    pub tool_uses: Vec<ToolUse>,
+    /// Identifies the request that `usage` belongs to, across repeated records.
+    #[serde(skip)]
+    pub usage_id: Option<Cow<'a, str>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct PayloadInfo<'a> {
     pub kind: &'a str,
+    pub kinds: Vec<&'a str>,
     pub chars: usize,
 }
 
@@ -65,59 +155,155 @@ fn classify_codex_tool(kind: &str) -> Option<CodexToolKind> {
     }
 }
 
-pub fn inspect(
-    mut reader: impl BufRead,
-    mut emit: Option<impl FnMut(Event<'_>) -> Result<()>>,
-    debug: bool,
-) -> Result<Summary> {
-    let mut summary = Summary::default();
-    let mut tools = ToolCalls::default();
-    let empty_usage = Map::new();
-    let mut buffer = Vec::new();
-    let mut line_number = 0_u64;
+/// Pulls one parsed JSON object at a time from a JSONL stream.
+pub struct Inspector<R> {
+    reader: R,
+    options: Options,
+    buffer: Vec<u8>,
+    line_number: u64,
+    summary: Summary,
+    tools: ToolCalls,
+}
 
-    loop {
-        buffer.clear();
-        if buffer.capacity() > MAX_RETAINED_BUFFER_CAPACITY {
-            buffer.shrink_to(MAX_RETAINED_BUFFER_CAPACITY);
-        }
-        let read = reader
-            .read_until(b'\n', &mut buffer)
-            .map_err(|error| target(format!("failed to read --session-log: {error}")))?;
-        if read == 0 {
-            break;
-        }
-        line_number = line_number
-            .checked_add(1)
-            .ok_or_else(|| target("--session-log exceeds the supported line count"))?;
-        let parsed = parse_line(&buffer, line_number);
+enum Line {
+    End,
+    Complete,
+    TooLong,
+}
 
-        match parsed {
-            Ok(None) => {}
-            Ok(Some(value)) => {
-                summary.parsed_lines += 1;
-                if let Some(emit) = &mut emit {
-                    emit(Event {
-                        line_number,
-                        timestamp: find_string(&value, &["timestamp", "created_at", "createdAt"]),
-                        event_type: find_string(&value, &["type", "role"]),
-                        tool_name: tools.observe(&value),
-                        usage: find_usage(&value).unwrap_or(&empty_usage),
-                        payload: payload_info(&value)?,
-                    })?;
-                }
+impl<R: BufRead> Inspector<R> {
+    pub fn new(reader: R, options: Options) -> Self {
+        Self {
+            reader,
+            options,
+            buffer: Vec::new(),
+            line_number: 0,
+            summary: Summary::default(),
+            tools: ToolCalls::default(),
+        }
+    }
+
+    /// Returns the next JSON object with its line number, recording skipped lines.
+    pub fn next_value(&mut self) -> Result<Option<(u64, Value)>> {
+        loop {
+            let line = self
+                .read_line()
+                .map_err(|error| target(format!("failed to read the session log: {error}")))?;
+            if matches!(line, Line::End) {
+                return Ok(None);
             }
-            Err(error) => {
-                if debug {
-                    write_stderr_line(format_args!("debug: skipped line {line_number}: {error}"));
+            self.line_number = self
+                .line_number
+                .checked_add(1)
+                .ok_or_else(|| target("the session log exceeds the supported line count"))?;
+            let parsed = match line {
+                Line::TooLong => Err(format!(
+                    "line exceeds {} bytes",
+                    self.options.max_line_bytes
+                )),
+                _ => parse_line(&self.buffer, self.line_number),
+            };
+            match parsed {
+                Ok(None) => {}
+                Ok(Some(value)) => {
+                    self.summary.parsed_lines += 1;
+                    return Ok(Some((self.line_number, value)));
                 }
-                summary
-                    .skipped_lines
-                    .push(SkippedLine { line_number, error });
+                Err(error) => self.skip(error),
             }
         }
     }
-    Ok(summary)
+
+    /// Normalizes a value from `next_value`. Pairing relies on calls in log order.
+    pub fn event<'v>(&mut self, line_number: u64, value: &'v Value) -> Result<Event<'v>> {
+        let tool_uses = self.tools.observe(value);
+        let tool_names: Vec<String> = tool_uses.iter().map(|tool| tool.name.clone()).collect();
+        Ok(Event {
+            record: "event",
+            source: None,
+            line_number,
+            timestamp: find_field(value, &["timestamp", "created_at", "createdAt"], |item| {
+                (item.is_string() || item.is_number()).then_some(item)
+            }),
+            dialect: dialect(value),
+            event_type: find_string(value, &["type", "role"]),
+            tool_name: tool_names.first().cloned(),
+            tool_names,
+            usage: find_usage(value).map_or_else(|| Cow::Owned(Map::new()), Cow::Borrowed),
+            payload: payload_info(value)?,
+            tool_uses,
+            usage_id: usage_id(value),
+        })
+    }
+
+    pub fn into_summary(self) -> Summary {
+        self.summary
+    }
+
+    fn skip(&mut self, error: String) {
+        let line_number = self.line_number;
+        if self.options.debug {
+            write_stderr_line(format_args!("debug: skipped line {line_number}: {error}"));
+        }
+        self.summary.skipped_count += 1;
+        if self.summary.skipped_lines.len() < MAX_SKIPPED_LINES {
+            self.summary
+                .skipped_lines
+                .push(SkippedLine { line_number, error });
+        }
+    }
+
+    /// Reads one line without its newline. The excess of an overlong line is
+    /// discarded as it is read, so it never accumulates in memory.
+    fn read_line(&mut self) -> io::Result<Line> {
+        self.buffer.clear();
+        if self.buffer.capacity() > MAX_RETAINED_BUFFER_CAPACITY {
+            self.buffer.shrink_to(MAX_RETAINED_BUFFER_CAPACITY);
+        }
+        let mut started = false;
+        let mut too_long = false;
+        loop {
+            let chunk = match self.reader.fill_buf() {
+                Ok(chunk) => chunk,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            let at_end = chunk.is_empty();
+            if at_end && !started {
+                return Ok(Line::End);
+            }
+            started = true;
+            let newline = chunk.iter().position(|byte| *byte == b'\n');
+            let part = &chunk[..newline.unwrap_or(chunk.len())];
+            too_long |= (self.buffer.len() + part.len()) as u64 > self.options.max_line_bytes;
+            if !too_long {
+                self.buffer.extend_from_slice(part);
+            }
+            let consumed = part.len() + usize::from(newline.is_some());
+            self.reader.consume(consumed);
+            if at_end || newline.is_some() {
+                return Ok(if too_long {
+                    Line::TooLong
+                } else {
+                    Line::Complete
+                });
+            }
+        }
+    }
+}
+
+pub fn inspect(
+    reader: impl BufRead,
+    mut emit: Option<impl FnMut(Event<'_>) -> Result<()>>,
+    options: &Options,
+) -> Result<Summary> {
+    let mut inspector = Inspector::new(reader, options.clone());
+    while let Some((line_number, value)) = inspector.next_value()? {
+        if let Some(emit) = &mut emit {
+            emit(inspector.event(line_number, &value)?)?;
+        }
+    }
+    Ok(inspector.into_summary())
 }
 
 fn parse_line(buffer: &[u8], line_number: u64) -> std::result::Result<Option<Value>, String> {
@@ -138,25 +324,42 @@ fn parse_line(buffer: &[u8], line_number: u64) -> std::result::Result<Option<Val
     if line.trim_ascii().is_empty() {
         Ok(None)
     } else {
-        serde_json::from_str::<Value>(line)
-            .map(Some)
-            .map_err(|error| error.to_string())
+        match serde_json::from_str::<Value>(line) {
+            Ok(value) if value.is_object() => Ok(Some(value)),
+            Ok(_) => Err("not a JSON object".to_string()),
+            Err(error) => Err(error.to_string()),
+        }
     }
 }
 
-fn find_string<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+fn find_field<'a, T>(
+    value: &'a Value,
+    keys: &[&str],
+    accept: impl Fn(&'a Value) -> Option<T> + Copy,
+) -> Option<T> {
     keys.iter()
-        .find_map(|key| field(value, key))
-        .or_else(|| {
-            value
-                .get("message")
-                .and_then(|item| find_string(item, keys))
-        })
-        .or_else(|| {
-            value
-                .get("payload")
-                .and_then(|item| find_string(item, keys))
-        })
+        .find_map(|key| value.get(key).and_then(accept))
+        .or_else(|| find_field(value.get("message")?, keys, accept))
+        .or_else(|| find_field(value.get("payload")?, keys, accept))
+}
+
+fn find_string<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    find_field(value, keys, Value::as_str)
+}
+
+fn dialect(value: &Value) -> Dialect {
+    let is_object = |key: &str| value.get(key).is_some_and(Value::is_object);
+    let kind = field(value, "type");
+    if is_object("payload") || kind.and_then(classify_codex_tool).is_some() {
+        Dialect::Codex
+    } else if is_object("message")
+        || field(value, "sessionId").is_some()
+        || matches!(kind, Some("user" | "assistant"))
+    {
+        Dialect::Claude
+    } else {
+        Dialect::Unknown
+    }
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -179,38 +382,101 @@ fn find_usage(value: &Value) -> Option<&Map<String, Value>> {
         })
 }
 
+/// Claude Code writes one record per content block and repeats the message usage on
+/// each. Codex repeats a token_count whose cumulative usage has not advanced.
+fn usage_id(value: &Value) -> Option<Cow<'_, str>> {
+    let id = match value.get("message").and_then(|item| call_id(item, "id")) {
+        Some(id) => Cow::Borrowed(id),
+        None => {
+            let payload = value.get("payload")?;
+            if field(payload, "type") != Some("token_count") {
+                return None;
+            }
+            let total = payload.get("info")?.get("total_token_usage")?;
+            Cow::Owned(total.as_object().map(|_| total.to_string())?)
+        }
+    };
+    (id.len() <= MAX_TRACKED_TEXT_BYTES).then_some(id)
+}
+
+/// Tool names by call ID. Completed calls stay for a while to name repeated results.
+struct CallNames {
+    pending: BoundedMap<String>,
+    completed: BoundedMap<String>,
+}
+
+impl Default for CallNames {
+    fn default() -> Self {
+        Self {
+            pending: BoundedMap::new(MAX_PENDING_CALLS),
+            completed: BoundedMap::new(MAX_COMPLETED_CALLS),
+        }
+    }
+}
+
+impl CallNames {
+    fn call(
+        &mut self,
+        item: &Value,
+        id: Option<&str>,
+        default_name: Option<&str>,
+    ) -> Option<ToolUse> {
+        let name = tool_name(item).or(default_name)?.to_owned();
+        if let Some(id) = id {
+            if id.len().max(name.len()) <= MAX_TRACKED_TEXT_BYTES {
+                self.pending.insert(id, name.clone());
+            }
+        }
+        Some(ToolUse {
+            role: ToolRole::Call,
+            name,
+        })
+    }
+
+    fn result(&mut self, item: &Value, id: Option<&str>) -> Option<ToolUse> {
+        let matched = id.and_then(|id| match self.pending.remove(id) {
+            Some(name) => {
+                self.completed.insert(id, name.clone());
+                Some(name)
+            }
+            None => self.completed.get(id).cloned(),
+        });
+        Some(ToolUse {
+            role: ToolRole::Result,
+            name: tool_name(item).map(str::to_owned).or(matched)?,
+        })
+    }
+}
+
 #[derive(Default)]
 struct ToolCalls {
-    claude: HashMap<String, String>,
-    codex: HashMap<String, String>,
+    claude: CallNames,
+    codex: CallNames,
 }
 
 impl ToolCalls {
-    fn observe(&mut self, value: &Value) -> Option<String> {
-        // Observe every content item, even though the event shows only the first name.
-        let mut first_name = None;
+    /// Returns every tool the record names, in order of appearance.
+    fn observe(&mut self, value: &Value) -> Vec<ToolUse> {
+        let mention = |name: &str| ToolUse {
+            role: ToolRole::Mention,
+            name: name.to_owned(),
+        };
+        let mut tools = Vec::new();
         for source in [Some(value), value.get("message")].into_iter().flatten() {
             if let Some(content) = source.get("content") {
                 let items = content
                     .as_array()
                     .map_or(std::slice::from_ref(content), Vec::as_slice);
                 for item in items {
-                    let name = match field(item, "type") {
+                    tools.extend(match field(item, "type") {
                         Some("tool_use" | "server_tool_use" | "mcp_tool_use") => {
-                            remember_call(&mut self.claude, item, call_id(item, "id"), None)
+                            self.claude.call(item, call_id(item, "id"), None)
                         }
-                        Some(kind)
-                            if kind == "tool_result"
-                                || kind == "mcp_tool_result"
-                                || kind.ends_with("_tool_result") =>
-                        {
-                            complete_call(&mut self.claude, item, call_id(item, "tool_use_id"))
+                        Some(kind) if kind == "tool_result" || kind.ends_with("_tool_result") => {
+                            self.claude.result(item, call_id(item, "tool_use_id"))
                         }
-                        _ => field(item, "tool_name").map(str::to_owned),
-                    };
-                    if first_name.is_none() {
-                        first_name = name;
-                    }
+                        _ => field(item, "tool_name").map(mention),
+                    });
                 }
             }
         }
@@ -218,16 +484,18 @@ impl ToolCalls {
         let codex_target = value.get("payload").unwrap_or(value);
         if let Some(role) = field(codex_target, "type").and_then(classify_codex_tool) {
             let id = codex_call_id(codex_target);
-            let name = match role {
+            tools.extend(match role {
                 CodexToolKind::Call { default_name } => {
-                    remember_call(&mut self.codex, codex_target, id, default_name)
+                    self.codex.call(codex_target, id, default_name)
                 }
-                CodexToolKind::Output => complete_call(&mut self.codex, codex_target, id),
-            };
-            first_name = first_name.or(name);
+                CodexToolKind::Output => self.codex.result(codex_target, id),
+            });
         }
 
-        first_name.or_else(|| find_string(value, &["tool_name"]).map(str::to_owned))
+        if tools.is_empty() {
+            tools.extend(find_string(value, &["tool_name"]).map(mention));
+        }
+        tools
     }
 }
 
@@ -237,28 +505,6 @@ fn call_id<'a>(item: &'a Value, key: &str) -> Option<&'a str> {
 
 fn codex_call_id(item: &Value) -> Option<&str> {
     call_id(item, "call_id").or_else(|| call_id(item, "id"))
-}
-
-fn remember_call(
-    calls: &mut HashMap<String, String>,
-    item: &Value,
-    id: Option<&str>,
-    default_name: Option<&str>,
-) -> Option<String> {
-    let name = tool_name(item).or(default_name)?.to_owned();
-    if let Some(id) = id {
-        calls.insert(id.to_owned(), name.clone());
-    }
-    Some(name)
-}
-
-fn complete_call(
-    calls: &mut HashMap<String, String>,
-    item: &Value,
-    id: Option<&str>,
-) -> Option<String> {
-    let matched = id.and_then(|id| calls.remove(id));
-    tool_name(item).map(str::to_owned).or(matched)
 }
 
 fn tool_name(value: &Value) -> Option<&str> {
@@ -301,7 +547,11 @@ fn payload_info(value: &Value) -> Result<PayloadInfo<'_>> {
             (CodexToolKind::Output, Some(inner)) => tool_output_chars(inner)?,
             (_, None) => serialized_chars(payload)?,
         };
-        return Ok(PayloadInfo { kind, chars });
+        return Ok(PayloadInfo {
+            kind,
+            kinds: vec![kind],
+            chars,
+        });
     }
 
     if field(payload, "type") == Some("reasoning") {
@@ -311,6 +561,7 @@ fn payload_info(value: &Value) -> Result<PayloadInfo<'_>> {
         {
             return Ok(PayloadInfo {
                 kind: payload_kind(content),
+                kinds: payload_kinds(content),
                 chars: content_item_chars(content)?,
             });
         }
@@ -323,6 +574,7 @@ fn payload_info(value: &Value) -> Result<PayloadInfo<'_>> {
         };
         return Ok(PayloadInfo {
             kind: "reasoning",
+            kinds: vec!["reasoning"],
             chars,
         });
     }
@@ -333,6 +585,7 @@ fn payload_info(value: &Value) -> Result<PayloadInfo<'_>> {
         .unwrap_or(payload);
     Ok(PayloadInfo {
         kind: payload_kind(content),
+        kinds: payload_kinds(content),
         chars: content_item_chars(content)?,
     })
 }
@@ -348,6 +601,21 @@ fn payload_kind(value: &Value) -> &str {
         Value::Null => "null",
         Value::Bool(_) => "bool",
         Value::Number(_) => "number",
+    }
+}
+
+/// The type of every typed content item in order, or the single overall kind.
+fn payload_kinds(value: &Value) -> Vec<&str> {
+    let kinds: Vec<&str> = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| field(item, "type"))
+        .collect();
+    if kinds.is_empty() {
+        vec![payload_kind(value)]
+    } else {
+        kinds
     }
 }
 
@@ -436,7 +704,7 @@ mod tests {
                 events.push(serde_json::to_value(&event).unwrap());
                 Ok(())
             }),
-            false,
+            &Options::default(),
         )
         .unwrap();
         (events, summary)
@@ -499,14 +767,14 @@ mod tests {
         assert_eq!(
             events[0]["Payload"],
             json!({
-                "Kind": "tool_use",
+                "Kind": "tool_use", "Kinds": ["tool_use"],
                 "Chars": write_input.to_string().chars().count()
             })
         );
         assert_eq!(
             events[1]["Payload"],
             json!({
-                "Kind": "tool_use",
+                "Kind": "tool_use", "Kinds": ["tool_use"],
                 "Chars": edit_input.to_string().chars().count()
             })
         );
@@ -523,11 +791,11 @@ mod tests {
         let (events, _) = collect_events(input.as_bytes());
         assert_eq!(
             events[0]["Payload"],
-            json!({"Kind": "thinking", "Chars": 3})
+            json!({"Kind": "thinking", "Kinds": ["thinking"], "Chars": 3})
         );
         assert_eq!(
             events[1]["Payload"],
-            json!({"Kind": "redacted_thinking", "Chars": 0})
+            json!({"Kind": "redacted_thinking", "Kinds": ["redacted_thinking"], "Chars": 0})
         );
     }
 
@@ -542,11 +810,11 @@ mod tests {
         let (events, _) = collect_events(input.as_bytes());
         assert_eq!(
             events[0]["Payload"],
-            json!({"Kind": "reasoning", "Chars": 5})
+            json!({"Kind": "reasoning", "Kinds": ["reasoning"], "Chars": 5})
         );
         assert_eq!(
             events[1]["Payload"],
-            json!({"Kind": "reasoning", "Chars": 0})
+            json!({"Kind": "reasoning", "Kinds": ["reasoning"], "Chars": 0})
         );
     }
 
@@ -608,32 +876,32 @@ mod tests {
         assert_eq!(
             events[0]["Payload"],
             json!({
-                "Kind": "local_shell_call",
+                "Kind": "local_shell_call", "Kinds": ["local_shell_call"],
                 "Chars": shell_action.to_string().chars().count()
             })
         );
         assert_eq!(events[1]["ToolName"], "local_shell");
         assert_eq!(
             events[1]["Payload"],
-            json!({"Kind": "local_shell_call_output", "Chars": 2})
+            json!({"Kind": "local_shell_call_output", "Kinds": ["local_shell_call_output"], "Chars": 2})
         );
         assert_eq!(events[2]["ToolName"], "web_search");
         assert_eq!(
             events[2]["Payload"],
             json!({
-                "Kind": "web_search_call",
+                "Kind": "web_search_call", "Kinds": ["web_search_call"],
                 "Chars": search_action.to_string().chars().count()
             })
         );
         assert_eq!(events[3]["ToolName"], "top_search");
         assert_eq!(
             events[3]["Payload"],
-            json!({"Kind": "function_call", "Chars": 2})
+            json!({"Kind": "function_call", "Kinds": ["function_call"], "Chars": 2})
         );
         assert_eq!(events[4]["ToolName"], "top_search");
         assert_eq!(
             events[4]["Payload"],
-            json!({"Kind": "function_call_output", "Chars": 4})
+            json!({"Kind": "function_call_output", "Kinds": ["function_call_output"], "Chars": 4})
         );
         assert_eq!(events[5]["ToolName"], Value::Null);
     }

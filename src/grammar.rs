@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read};
@@ -109,8 +110,20 @@ fn should_expand(arg: &Arg, name: &str, streamed: &[&str]) -> bool {
         && arg.get_possible_values().is_empty()
 }
 
+/// Returns the flag that a boolean flag negates or is negated by.
+fn opposite_flag(root: &Command, command: &Command, arg: &Arg) -> Option<String> {
+    let name = arg.get_long()?;
+    let opposite = match name.strip_prefix("no-") {
+        Some(positive) => positive.to_owned(),
+        None => format!("no-{name}"),
+    };
+    let is_flag = |arg: &Arg| matches!(arg.get_action(), ArgAction::SetTrue);
+    (is_flag(arg) && find_long(root, command, &opposite).is_some_and(is_flag)).then_some(opposite)
+}
+
 /// Expands `file://` values on known non-enum, non-streamed option parameters
-/// and rewrites a trailing `help` on a leaf operation into `--help`.
+/// rewrites a trailing `help` on a leaf operation into `--help`, and keeps only the
+/// last of repeated or opposing `--flag` / `--no-flag` tokens.
 pub fn prepare(root: &Command, raw: Vec<OsString>, streamed: &[&str]) -> Result<Vec<String>> {
     prepare_with(
         root,
@@ -139,6 +152,8 @@ fn prepare_with<R: Read>(
     let mut command = root;
     let mut path = Vec::new();
     let mut saw_leaf_positional = false;
+    let mut flags: HashMap<String, usize> = HashMap::new();
+    let mut superseded = Vec::new();
     let mut index = 1;
     while index < argv.len() {
         let token = argv[index].clone();
@@ -154,6 +169,10 @@ fn prepare_with<R: Read>(
                     argv[index] = format!("--{name}={expanded}");
                 }
             } else if let Some(arg) = find_long(root, command, rest) {
+                if let Some(opposite) = opposite_flag(root, command, arg) {
+                    superseded.extend(flags.remove(&opposite));
+                    superseded.extend(flags.insert(rest.to_owned(), index));
+                }
                 let range = value_range(arg);
                 let expand = should_expand(arg, rest, streamed);
                 let mut taken = 0;
@@ -188,6 +207,11 @@ fn prepare_with<R: Read>(
         }
         index += 1;
     }
+    let mut position = 0;
+    argv.retain(|_| {
+        position += 1;
+        !superseded.contains(&(position - 1))
+    });
     Ok(argv)
 }
 
@@ -210,6 +234,12 @@ mod tests {
             .arg(
                 Arg::new("debug")
                     .long("debug")
+                    .global(true)
+                    .action(ArgAction::SetTrue),
+            )
+            .arg(
+                Arg::new("no-debug")
+                    .long("no-debug")
                     .global(true)
                     .action(ArgAction::SetTrue),
             )
@@ -391,6 +421,37 @@ mod tests {
         .unwrap();
         assert_eq!(not_help[4], "--query");
         assert_eq!(not_help[5], "file:///nonexistent/not-a-query");
+    }
+
+    #[test]
+    fn last_boolean_flag_wins_across_command_levels() {
+        let cmd = sample_command();
+        let leaf = ["session", "inspect-session"];
+        for (before, after, expected) in [
+            (&["--debug"][..], &["--no-debug"][..], &["--no-debug"][..]),
+            (&["--no-debug"], &["--debug"], &["--debug"]),
+            (&["--debug", "--debug"], &[], &["--debug"]),
+            (&["--debug", "--no-debug"], &["--debug"], &["--debug"]),
+        ] {
+            let raw = [&["bin"], before, &leaf, after].concat();
+            let prepared = prepare(&cmd, os_args(&raw), &["session-log"]).unwrap();
+            let flags: Vec<&String> = prepared.iter().filter(|t| t.starts_with("--")).collect();
+            assert_eq!(flags, expected, "{raw:?}");
+            assert_eq!(prepared.len(), 3 + expected.len());
+        }
+
+        let value = [
+            "bin",
+            "session",
+            "inspect-session",
+            "--debug",
+            "--session-log",
+            "--no-debug",
+        ];
+        assert_eq!(
+            prepare(&cmd, os_args(&value), &["session-log"]).unwrap(),
+            value
+        );
     }
 
     #[test]

@@ -27,6 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
+      actions: read
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -35,6 +36,15 @@ jobs:
         run: |
           if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
             echo "::error::Dispatch the release workflow from $DEFAULT_BRANCH."
+            exit 1
+          fi
+      - name: Require successful CI for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          conclusion=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=1" --jq '.workflow_runs[0] | .conclusion // .status // "missing"')
+          if [[ "$conclusion" != success ]]; then
+            echo "::error::The latest CI run for $GITHUB_SHA is '$conclusion'. Run ci.yml on $DEFAULT_BRANCH and dispatch again once it succeeds."
             exit 1
           fi
       - uses: actions/checkout@v7.0.1
@@ -89,9 +99,57 @@ jobs:
           path: ${{ runner.temp }}/release.bundle
           retention-days: 1
 
+  binaries:
+    name: Build ${{ matrix.target }}
+    needs: [check]
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: release-bundle
+          path: ${{ runner.temp }}
+      - name: Build and package the binary
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          git fetch "$RUNNER_TEMP/release.bundle" HEAD
+          git checkout --detach FETCH_HEAD
+          rustup target add "$TARGET"
+          cargo build --locked --release --target "$TARGET"
+          binary="target/$TARGET/release/$CRATE"
+          [[ "$("$binary" --version)" == "$CRATE $VERSION" ]]
+          name="$CRATE-v$VERSION-$TARGET"
+          mkdir -p "dist/$name"
+          cp "$binary" README.md LICENSE "dist/$name/"
+          cd dist
+          tar -czf "$name.tar.gz" "$name"
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: binary-${{ matrix.target }}
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+          retention-days: 1
+
   tag:
     name: Push commit and tag
-    needs: [check]
+    needs: [check, binaries]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -169,7 +227,12 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: binary-*
+          path: dist
+          merge-multiple: true
       - env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check.outputs.version }}
-        run: gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$CRATE v$VERSION" --generate-notes
+        run: gh release create "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "$CRATE v$VERSION" --generate-notes

@@ -38,9 +38,9 @@ Before (`session.jsonl`):
 After (stdout):
 
 ```json
-{"LineNumber":1,"Timestamp":"2026-02-27T09:36:33Z","EventType":"assistant","ToolName":"Read","Usage":{"input_tokens":120,"output_tokens":45},"Payload":{"Kind":"thinking","Chars":40}}
-{"LineNumber":2,"Timestamp":"2026-02-27T09:36:34Z","EventType":"user","ToolName":"Read","Usage":{},"Payload":{"Kind":"tool_result","Chars":17}}
-{"ParsedLines":2,"SkippedLines":[]}
+{"Record":"event","LineNumber":1,"Timestamp":"2026-02-27T09:36:33Z","Dialect":"claude","EventType":"assistant","ToolName":"Read","ToolNames":["Read"],"Usage":{"input_tokens":120,"output_tokens":45},"Payload":{"Kind":"thinking","Kinds":["thinking","tool_use"],"Chars":40}}
+{"Record":"event","LineNumber":2,"Timestamp":"2026-02-27T09:36:34Z","Dialect":"claude","EventType":"user","ToolName":"Read","ToolNames":["Read"],"Usage":{},"Payload":{"Kind":"tool_result","Kinds":["tool_result"],"Chars":17}}
+{"Record":"summary","SchemaVersion":1,"ParsedLines":2,"SkippedCount":0,"SkippedLines":[]}
 ```
 
 ## Install and develop
@@ -57,6 +57,8 @@ Or install from crates.io with Cargo:
 cargo install rust-inspect-jsonl
 ```
 
+Each [GitHub Release](https://github.com/conao3/rust-inspect-jsonl/releases) also carries prebuilt archives with SHA-256 checksums for `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, and `aarch64-apple-darwin`.
+
 The repository ships a Nix flake with the package, checks, formatter, and Rust development shell:
 
 ```sh
@@ -68,9 +70,9 @@ cargo run -- session inspect-session --session-log file://session.jsonl
 
 The CLI uses an AWS CLI-style grammar: `rust-inspect-jsonl [global options] <command> <subcommand> [--parameter value ...]`.
 
-- Parameters are named `--kebab-case` options. The CLI takes no positional arguments.
-- `file://` is a literal prefix stripped from known non-enum option values (no percent-decoding and no `~` expansion; non-streamed parameter files are capped at 16 MiB). For `--session-log`, `file://<path>` streams the file line by line, `-` reads stdin (`file:///dev/stdin` also works), and any other value is parsed as literal JSONL (with a `did you mean file://...` hint if a bare existing path fails as non-JSONL).
-- Global options: `--output json|text|table` (default `json`), `--debug` (also reports each skipped line on stderr), `--version`.
+- Parameters are named `--kebab-case` options. The CLI takes no positional arguments. Every boolean flag has a `--no-` form (`--strict` / `--no-strict`), and the last of the two wins.
+- `file://` is a literal prefix stripped from known non-enum option values (no percent-decoding and no `~` expansion; non-streamed parameter files are capped at 16 MiB). For `--session-log` and `--session-logs`, `file://<path>` streams the file line by line, `-` reads stdin (`file:///dev/stdin` also works), and any other value is parsed as literal JSONL (with a `did you mean file://...` hint if a bare existing path fails as non-JSONL).
+- Global options: `--output json|text|table` (default `json`), `--debug` / `--no-debug` (also reports each skipped line on stderr), `--version`.
 - Trailing `help` works at every hierarchy level: `rust-inspect-jsonl help`, `rust-inspect-jsonl session help`, `rust-inspect-jsonl session inspect-session help`.
 
 Exit codes:
@@ -79,38 +81,67 @@ Exit codes:
 |------|---------|
 | `0` | Success, including clean early exit when downstream closes stdout (`BrokenPipe`) |
 | `252` | CLI syntax or parameter error, including a `file://` path that cannot be opened or is a directory |
-| `254` | Mid-stream `--session-log` read error, or the log has non-empty lines and none is valid JSON |
+| `254` | Mid-stream log read error, a log with non-empty lines of which none is a JSON object, or any skipped line under `--strict` |
 | `255` | Output write failure (other than `BrokenPipe`) or unexpected internal error |
 
 ### Streaming exception
 
-`session inspect-session` streams its result instead of buffering one JSON document until EOF:
+Every `session` command writes a sequence of records instead of buffering one JSON document until EOF. `Record` names the type of each record, and the output ends with one `summary` record per log.
 
-- `--output json` writes NDJSON directly to a buffered stdout writer (flushing per record when reading stdin or writing to a terminal): one compact JSON object per parsed event, followed by one summary line.
-- `--output text` and `--output table` render each record separately and escape ASCII/C1 control characters, Unicode bidirectional controls (`U+061C`, `U+200E`, `U+200F`, `U+202A..U+202E`, `U+2066..U+2069`), line/paragraph separators (`U+2028`, `U+2029`), and `U+FEFF`.
-- If every non-empty line is invalid, the CLI writes the summary before exiting with code `254`. An empty, ASCII-whitespace-only, or UTF-8-BOM-only log succeeds with `ParsedLines: 0`.
+- `--output json` writes NDJSON: one compact JSON object per record, flushed per record when reading stdin or writing to a terminal.
+- `--output text` writes one tab-separated line per record. The columns are the record's fields in JSON order, with the fields of `Payload` in place of `Payload`, so a record type always has the same number of columns. Lists are joined with `,`, objects are written as `key=value` pairs, deeper values are compact JSON, and missing or empty values are `None`.
+- `--output table` draws a box per record, titled with the command name or `Summary`, and omits empty nested objects such as `Usage`.
+- `text` and `table` escape ASCII/C1 control characters, Unicode bidirectional controls (`U+061C`, `U+200E`, `U+200F`, `U+202A..U+202E`, `U+2066..U+2069`), line/paragraph separators (`U+2028`, `U+2029`), and `U+FEFF`.
+- If every non-empty line is invalid, the CLI writes its records before exiting with code `254`. An empty, ASCII-whitespace-only, or UTF-8-BOM-only log succeeds with `ParsedLines: 0`.
 
-The inspector reads file and stdin input one line at a time, including a final line without a newline, and shrinks its line buffer back to 64 KiB after oversized lines. It retains skipped-line diagnostics and IDs of observed tool calls still awaiting their first result, without accumulating parsed events. `--summary-only` skips event emission and tool-call tracking.
+Logs are read one line at a time, including a final line without a newline. Parsed events are not accumulated, and the state kept across lines is limited:
+
+| State | Limit |
+|-------|-------|
+| Line buffer | `--max-line-bytes` (default 64 MiB); a longer line is discarded as it is read and reported as skipped. The buffer shrinks back to 64 KiB after large lines |
+| `SkippedLines` | First 1000 entries; `SkippedCount` always counts all of them |
+| Tool calls awaiting a result | 16384 most recent per dialect |
+| Completed tool calls, kept to name repeated results | 1024 most recently used per dialect |
+
+A tool call whose ID or name exceeds 1024 bytes is reported but not paired with its result.
 
 ## Commands
 
+Every command accepts these parameters:
+
+- `--session-log`: JSONL session log (`file://<path>`, `-` or `file:///dev/stdin` for stdin, or literal JSONL text). `merge-sessions` takes `--session-logs` instead.
+- `--max-line-bytes`: longest accepted line in bytes, excluding its newline (default `67108864`).
+- `--strict` / `--no-strict`: exit with `254` after the normal output when any line was skipped.
+- `--redact` / `--no-redact`: make the output safer to share. Tool names become `tool-1`, `tool-2`, and so on, consistently within one run; string values inside `Usage` become `[REDACTED]`; and `Source` becomes `source-1`, `source-2`, and so on. Timestamps, event types, payload kinds, `Usage` keys, numbers, and messages on stderr are not changed.
+
+Every command ends with this record for each log:
+
+```json
+{"Record":"summary","SchemaVersion":1,"ParsedLines":2,"SkippedCount":0,"SkippedLines":[]}
+```
+
+`SchemaVersion` identifies the record schema. It is independent of the crate version and increases when a field is removed or changes meaning.
+
 ### `session inspect-session`
+
+Streams one normalized `event` record per JSON object.
 
 ```sh
 rust-inspect-jsonl session inspect-session --session-log file://session.jsonl
 cat session.jsonl | rust-inspect-jsonl session inspect-session --session-log -
 ```
 
-Parameters:
-
-- `--session-log`: raw JSONL session log (`file://<path>`, `-` or `file:///dev/stdin` for stdin, or literal JSONL text).
-- `--summary-only`: omit event records and print only the final summary with identical counts, diagnostics, and exit status.
+- `--summary-only` / `--no-summary-only`: omit event records and print only the final summary with identical counts, diagnostics, and exit status. This also skips tool-call tracking.
 
 Normalization rules:
 
-- **Input framing**: strips a leading UTF-8 BOM (`U+FEFF`) on line 1, reports UTF-16 LE/BE BOMs explicitly in `SkippedLines`, treats ASCII-whitespace-only lines as blank, and recovers after invalid UTF-8 or malformed JSON lines.
-- **`ToolName` resolution**: pairs Claude tool calls (`tool_use`, `server_tool_use`, `mcp_tool_use`) with tool results (`tool_result`, `mcp_tool_result`, `*_tool_result`) via `id` / `tool_use_id`, and pairs recognized Codex tool calls (`function_call`, `custom_tool_call`, `local_shell_call`, `web_search_call`, `mcp_tool_call`) with their `*_output` counterparts via `call_id` (falling back to `id`). Built-in Codex calls without an explicit `name` resolve to `"local_shell"` or `"web_search"`. Call IDs are consumed on the first matching result, so duplicate result records with the same ID resolve to `ToolName: null` unless the result carries its own tool name.
-- **`Usage` invariant**: always an unaggregated JSON object (`{}` when absent or `null`). If an outer `"usage"` field is `null`, lookup falls back to `message.usage`, `payload.usage`, or Codex `token_count` `payload.info.last_token_usage` (never cumulative `total_token_usage`).
+- **Input framing**: strips a leading UTF-8 BOM (`U+FEFF`) on line 1, reports UTF-16 LE/BE BOMs explicitly in `SkippedLines`, treats ASCII-whitespace-only lines as blank, and recovers after invalid UTF-8, malformed JSON, overlong lines, and JSON values that are not objects.
+- **`Dialect`**: `codex` for records with a `payload` object or a Codex tool type, `claude` for records with a `message` object, a `sessionId`, or type `user` or `assistant`, and `unknown` otherwise.
+- **`Timestamp`**: the first string or number among `timestamp`, `created_at`, and `createdAt`, passed through unchanged.
+- **`EventType`**: the outer record type, so Codex tool and message records stay `response_item`; `Payload.Kind` tells them apart.
+- **Parallel tools**: `ToolNames` lists every resolved tool name of the record in order, and `Payload.Kinds` lists the type of every typed content item. `ToolName` and `Payload.Kind` are their first entries.
+- **`ToolName` resolution**: pairs Claude tool calls (`tool_use`, `server_tool_use`, `mcp_tool_use`) with tool results (`tool_result`, `mcp_tool_result`, `*_tool_result`) via `id` / `tool_use_id`, and pairs recognized Codex tool calls (`function_call`, `custom_tool_call`, `local_shell_call`, `web_search_call`, `mcp_tool_call`) with their `*_output` counterparts via `call_id` (falling back to `id`). Built-in Codex calls without an explicit `name` resolve to `"local_shell"` or `"web_search"`. Repeated results with the same ID resolve to the same name.
+- **`Usage` invariant**: in event records, always an unaggregated JSON object (`{}` when absent or `null`). If an outer `"usage"` field is `null`, lookup falls back to `message.usage`, `payload.usage`, or Codex `token_count` `payload.info.last_token_usage` (never cumulative `total_token_usage`).
 - **`Payload.Chars` sizing**: counts Unicode scalar values (`char` count, not UTF-8 byte length):
   - `text`, `input_text`, `output_text`, `summary_text`, `reasoning_text`: scalar count of the `text` string.
   - Claude `thinking`: scalar count of `thinking` only (`signature` is excluded); `redacted_thinking` counts as `0`.
@@ -123,7 +154,7 @@ Normalization rules:
 Keep only the event lines:
 
 ```sh
-rust-inspect-jsonl session inspect-session --session-log file://session.jsonl | jq -c 'select(has("LineNumber"))' > events.inspect.jsonl
+rust-inspect-jsonl session inspect-session --session-log file://session.jsonl | jq -c 'select(.Record == "event")' > events.inspect.jsonl
 ```
 
 Show only the parse summary of a stream:
@@ -132,18 +163,70 @@ Show only the parse summary of a stream:
 cat session.jsonl | rust-inspect-jsonl session inspect-session --session-log - --summary-only
 ```
 
+### `session summarize-session`
+
+Writes one `session` record with `FirstTimestamp`, `LastTimestamp`, `DurationMs`, `PayloadChars`, record counts by `Dialects` and `EventTypes`, call and result counts by tool in `Tools`, and `UsageTotals`.
+
+`UsageTotals` sums the top-level non-negative integer counters of `Usage`. Records that repeat the usage of one request, recognized by an equal `message.id` or an unchanged Codex `total_token_usage`, count once with the last value. At most 4096 recent requests are remembered, and names beyond 4096 distinct ones are grouped under `(other)`.
+
+```sh
+rust-inspect-jsonl session summarize-session --session-log file://session.jsonl
+```
+
+### `session list-top-events`
+
+Lists the `event` records with the highest value of one `Usage` counter, best first, with a `Rank` field. Records of the same request appear once, and ties keep log order.
+
+- `--usage-key`: top-level counter to rank by (default `output_tokens`). Events without it are left out.
+- `--max-items`: number of records, from 1 to 10000 (default `10`).
+
+```sh
+rust-inspect-jsonl session list-top-events --session-log file://session.jsonl --usage-key input_tokens --max-items 5
+```
+
+### `session list-top-payloads`
+
+Lists the largest payloads by `Payload.Chars` as `payload` records with a `Rank` field. Ties keep log order.
+
+- `--max-items`: number of records, from 1 to 10000 (default `10`).
+
+```sh
+rust-inspect-jsonl session list-top-payloads --session-log file://session.jsonl
+```
+
+### `session get-timeline`
+
+Streams one `timeline` record per event in log order, with `ElapsedMs` since the first usable timestamp and `DeltaMs` since the previous one. Both can be negative when a log is out of order, and are `null` for a record without a usable timestamp.
+
+```sh
+rust-inspect-jsonl session get-timeline --session-log file://session.jsonl
+```
+
+Time calculations accept RFC 3339 strings and Unix epoch numbers. A number below 100000000000 in magnitude is read as seconds, and any other as milliseconds.
+
+### `session merge-sessions`
+
+Streams the `event` records of several logs in time order, each with a `Source` field, then one `summary` per log. Only one event per log is held in memory. Events keep the order of their own log, an event without a usable timestamp takes the latest time already seen in its log, and ties follow the argument order.
+
+- `--session-logs`: one or more inputs in the form `--session-log` takes; stdin can appear once. `Source` is the input as given, or `inline-<n>` for literal JSONL text.
+
+```sh
+rust-inspect-jsonl session merge-sessions --session-logs file://claude.jsonl file://codex.jsonl
+```
+
 ## Verification
 
 ```sh
 nix develop --command make check
 nix fmt -- --check
-nix build --no-link
+nix flake check
+nix develop --command make audit
 nix develop --command cargo publish --locked --dry-run
 ```
 
 ## Release
 
-After CI passes on `master`, trigger [release.yml](.github/workflows/release.yml) with a `patch`, `minor`, or `major` bump. The workflow validates the SemVer version, runs `make check` and `cargo publish --locked --dry-run`, pushes the version commit and annotated tag atomically, publishes to crates.io via OIDC Trusted Publishing, and creates a GitHub Release with generated notes.
+After CI passes on `master`, trigger [release.yml](.github/workflows/release.yml) with a `patch`, `minor`, or `major` bump. The workflow requires the latest CI run of the released commit to have succeeded, validates the SemVer version, runs `make check` and `cargo publish --locked --dry-run`, builds the release binaries, pushes the version commit and annotated tag atomically, publishes to crates.io via OIDC Trusted Publishing, and creates a GitHub Release with the binaries and generated notes, which serve as the changelog.
 
 ```sh
 gh workflow run release.yml --repo conao3/rust-inspect-jsonl --ref master -f version_bump=patch

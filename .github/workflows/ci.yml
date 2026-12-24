@@ -4,6 +4,7 @@ on:
   push:
     branches: [master]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,8 +15,12 @@ concurrency:
 
 jobs:
   rust:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     env:
       CARGO_BUILD_JOBS: '2'
       RUST_TEST_THREADS: '2'
@@ -28,7 +33,18 @@ jobs:
         run: nix develop --command make check
       - name: Check Nix formatting
         run: nix fmt -- --check
-      - name: Build Nix package
-        run: nix build --no-link
+      - name: Run flake checks
+        run: nix flake check
       - name: Dry-run crates.io package verification
         run: nix develop --command cargo publish --locked --dry-run
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v32.1.1
+      - name: Check dependency advisories, licenses, and sources
+        run: nix develop --command make audit

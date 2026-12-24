@@ -1,4 +1,9 @@
+pub mod bounded;
 pub mod error;
 pub mod grammar;
+pub mod merge;
 pub mod output;
+pub mod redact;
+pub mod report;
 pub mod session;
+pub mod timestamp;
