@@ -3,6 +3,7 @@ pub mod error;
 pub mod grammar;
 pub mod merge;
 pub mod output;
+pub mod profile;
 pub mod redact;
 pub mod report;
 pub mod session;

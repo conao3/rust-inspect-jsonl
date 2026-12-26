@@ -12,7 +12,7 @@ const MAX_SKIPPED_LINES: usize = 1000;
 const MAX_PENDING_CALLS: usize = 16_384;
 const MAX_COMPLETED_CALLS: usize = 1024;
 /// Longer IDs and names are not remembered for matching later records.
-const MAX_TRACKED_TEXT_BYTES: usize = 1024;
+pub(crate) const MAX_TRACKED_TEXT_BYTES: usize = 1024;
 
 /// Version of the output record schema, independent of the crate version.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -96,6 +96,7 @@ pub enum ToolRole {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolUse {
+    pub id: Option<String>,
     pub role: ToolRole,
     pub name: String,
 }
@@ -429,6 +430,9 @@ impl CallNames {
         }
         Some(ToolUse {
             role: ToolRole::Call,
+            id: id
+                .filter(|id| id.len() <= MAX_TRACKED_TEXT_BYTES)
+                .map(str::to_owned),
             name,
         })
     }
@@ -443,6 +447,9 @@ impl CallNames {
         });
         Some(ToolUse {
             role: ToolRole::Result,
+            id: id
+                .filter(|id| id.len() <= MAX_TRACKED_TEXT_BYTES)
+                .map(str::to_owned),
             name: tool_name(item).map(str::to_owned).or(matched)?,
         })
     }
@@ -459,6 +466,7 @@ impl ToolCalls {
     fn observe(&mut self, value: &Value) -> Vec<ToolUse> {
         let mention = |name: &str| ToolUse {
             role: ToolRole::Mention,
+            id: None,
             name: name.to_owned(),
         };
         let mut tools = Vec::new();

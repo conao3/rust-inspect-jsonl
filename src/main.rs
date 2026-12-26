@@ -10,7 +10,7 @@ use rust_inspect_jsonl::output::{self, OutputFormat};
 use rust_inspect_jsonl::redact::Redactor;
 use rust_inspect_jsonl::report::{PayloadEntry, SessionTotals, Timeline, TopList};
 use rust_inspect_jsonl::session::{DEFAULT_MAX_LINE_BYTES, Event, Options, Summary};
-use rust_inspect_jsonl::{grammar, merge, session};
+use rust_inspect_jsonl::{grammar, merge, profile, session};
 
 const STREAMED: [&str; 2] = ["session-log", "session-logs"];
 const STDOUT_BUFFER_CAPACITY: usize = 64 * 1024;
@@ -51,6 +51,10 @@ enum SessionCommand {
     /// Aggregate a session log into one record (time range, event types, tool calls, usage totals), then one summary record
     #[command(name = "summarize-session")]
     Summarize(SingleLogArgs),
+    /// Measure tool concurrency, idle gaps and turn latency
+    Profile(SingleLogArgs),
+    /// Export a versioned session with turns, tool calls and token counts
+    Normalize(SingleLogArgs),
     /// List the events with the highest value of one usage counter, then one summary record
     ListTopEvents(ListTopEventsArgs),
     /// Stream the elapsed time of each event in log order, then one summary record
@@ -66,6 +70,8 @@ impl SessionCommand {
     fn inputs(&self) -> (&'static str, &'static str, &[String], &ProcessingArgs) {
         let (title, input) = match self {
             Self::Inspect(args) => ("InspectSession", &args.input),
+            Self::Profile(args) => ("Profile", args),
+            Self::Normalize(args) => ("Normalize", args),
             Self::Summarize(args) => ("SummarizeSession", args),
             Self::ListTopEvents(args) => ("ListTopEvents", &args.input),
             Self::GetTimeline(args) => ("GetTimeline", args),
@@ -319,6 +325,15 @@ fn run_command(
         }
         SessionCommand::Inspect(_) => {
             inspect_events(reader, options, redactor, |event| out.record(event))
+        }
+        SessionCommand::Profile(_) | SessionCommand::Normalize(_) => {
+            let (report, summary) = profile::analyze(reader, options, redactor)?;
+            if matches!(command, SessionCommand::Profile(_)) {
+                out.record(&report.profile())?;
+            } else {
+                out.record(&report)?;
+            }
+            Ok(summary)
         }
         SessionCommand::Summarize(_) => {
             let mut totals = SessionTotals::default();

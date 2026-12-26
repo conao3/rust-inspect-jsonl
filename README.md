@@ -173,6 +173,83 @@ Writes one `session` record with `FirstTimestamp`, `LastTimestamp`, `DurationMs`
 rust-inspect-jsonl session summarize-session --session-log file://session.jsonl
 ```
 
+### `session profile` and `session normalize`
+
+```sh
+rust-inspect-jsonl session profile --session-log file://session.jsonl
+rust-inspect-jsonl session normalize --session-log file://session.jsonl
+```
+
+Use one log per agent session. Both commands read to EOF and write one report
+followed by the parse summary. For clojure-ccboard or rust-agent-cockpit, read
+the default NDJSON output of `normalize`, select `Record == "normalized"` and
+check `SchemaVersion == 1`. Join calls to turns within that report by `Turn`.
+Use the session and agent IDs to distinguish logs, with a caller-supplied
+source key when IDs are absent. No prompts, arguments or tool outputs are exported.
+
+#### Report schema v1
+
+| Field | JSON type and meaning |
+|-------|-----------------------|
+| `Record`, `SchemaVersion` | String `normalized` or `profile` and integer `1` |
+| `Session` | Object containing metadata, timing, counts and usage |
+| `Turns` | Array in log order. Each object has a one-based integer `Turn`, integer `CallCount`, `Timing` and `Usage` |
+| `ToolCalls` | Normalized report only. Array of calls in start record order |
+| `LongestCalls` | Profile only. Up to ten timed calls by descending duration, ties in log order |
+
+`Session` includes `Timing`, `Usage`, integer `CallCount` and `UntimedCalls`,
+boolean `Truncated`, and four nullable strings. `Dialect` is the first recognized
+dialect (`claude` or `codex`). `SessionId` comes from Claude `sessionId` or
+Codex session metadata `id`. `AgentId` uses `agentId`, payload `agent_id`
+or the Codex thread spawn nickname. `ParentSessionId` uses the Codex thread
+spawn parent thread ID. With `--redact`, these three IDs and call IDs are
+null and tool names are pseudonyms.
+
+Each call has integer `Turn`, string `ToolName`, nullable string `CallId`,
+one-based integer `CallLine`, nullable integer `ResultLine`, and nullable
+integer `StartMs`, `EndMs` and `DurationMs`. The first matching result closes
+the latest pending call with that dialect and ID. A missing result or timestamp,
+or an end before the start, leaves duration null and increments `UntimedCalls`.
+Such calls contribute no measured wait.
+
+#### Timing and usage
+
+Claude user prompts start turns. Messages containing tool results continue
+the turn. Codex `task_started` or a user prompt starts a turn, with adjacent
+prompt echoes grouped together. Logs beginning mid-turn get an implicit turn
+at the first observed work. A late result extends the originating turn.
+Session timing spans all valid timestamps, including gaps between turns.
+Each turn spans its own observed timestamps.
+
+| `Timing` field | Meaning |
+|----------------|---------|
+| `StartMs`, `EndMs` | Earliest and latest Unix milliseconds |
+| `DurationMs` | End minus start |
+| `PeakConcurrency` | Maximum number of simultaneous calls |
+| `ToolWaitMs` | Wall time with one or more calls outstanding |
+| `ParallelMs` | Portion of wait with at least two calls outstanding |
+| `IdleMs`, `LongestIdleMs` | Total and longest contiguous time outside measured calls, including leading and trailing gaps |
+
+All timing fields are integers. Without valid timestamps the bounds, duration
+and idle fields are null and the other metrics are zero. Intervals include the
+start and exclude the end. Two calls spanning seconds 1 to 4 and 2 to 5 in a
+six-second turn give 4000 ms wait, 2000 ms parallel and 2000 ms idle.
+Idle time can include model generation, user input or unobserved work.
+Wait measures elapsed time between log records and can include scheduling delays.
+
+`Usage` is an object with optional nonnegative integer counters
+`input_tokens`, `output_tokens`, `cached_input_tokens`, `cache_read_input_tokens`,
+`cache_creation_input_tokens` and `reasoning_output_tokens`. Codex contributes
+`last_token_usage` from token counts. For repeated Claude message IDs or
+Codex cumulative snapshots, the latest nonempty usage replaces the earlier
+contribution. Session counters sum the turn counters.
+
+Reports retain up to 4096 turns, 16384 calls and 4096 recent usage IDs.
+`Truncated` flags turn or call overflow, usage ID eviction, or oversized
+metadata or tool names. IDs longer than 1024 bytes are omitted and oversized
+tool names become `(other)`. Treat truncated metrics as partial. The parse
+summary covers the entire input.
+
 ### `session list-top-events`
 
 Lists the `event` records with the highest value of one `Usage` counter, best first, with a `Rank` field. Records of the same request appear once, and ties keep log order.

@@ -950,3 +950,41 @@ fn redact_hides_names_strings_and_paths_consistently() {
         json!({"output_tokens": 4, "tier": "[REDACTED]"})
     );
 }
+
+#[test]
+fn normalized_and_profile_share_timings_and_honor_processing_options() {
+    let log = r#"{"sessionId":"private-session","type":"assistant","timestamp":"2026-01-01T00:00:00Z","message":{"content":[{"type":"tool_use","id":"private-id","name":"private-name"}]}}
+bad
+{"type":"user","timestamp":"2026-01-01T00:00:00.250Z","message":{"content":[{"type":"tool_result","tool_use_id":"private-id"}]}}"#;
+    for (command, kind, calls) in [
+        ("normalize", "normalized", "ToolCalls"),
+        ("profile", "profile", "LongestCalls"),
+    ] {
+        let output = binary()
+            .args([
+                "session",
+                command,
+                "--session-log",
+                log,
+                "--strict",
+                "--redact",
+            ])
+            .output()
+            .unwrap();
+        let rows = records(&output, 254);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["Record"], kind);
+        assert_eq!(rows[0]["SchemaVersion"], 1);
+        assert_eq!(rows[0]["Session"]["Timing"]["ToolWaitMs"], 250);
+        assert_eq!(
+            rows[0][calls][0],
+            json!({
+                "Turn":1,"CallId":null,"ToolName":"tool-1","CallLine":1,"ResultLine":3,
+                "StartMs":1767225600000i64,"EndMs":1767225600250i64,"DurationMs":250
+            })
+        );
+        assert!(!rows[0].to_string().contains("private"));
+        assert_eq!(rows[1]["Record"], "summary");
+        assert_eq!(rows[1]["SkippedCount"], 1);
+    }
+}
