@@ -1,0 +1,38 @@
+name: CI (macOS)
+
+on:
+  schedule:
+    - cron: "14 6 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: '2'
+      RUST_TEST_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v32.1.1
+      - name: Check Rust workspace
+        run: nix develop --command make check
+      - name: Check Nix formatting
+        run: nix fmt -- --check
+      - name: Run flake checks
+        run: nix flake check
+      - name: Dry-run crates.io package verification
+        run: nix develop --command cargo publish --locked --dry-run
