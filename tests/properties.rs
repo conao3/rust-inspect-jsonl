@@ -2,6 +2,7 @@ use rust_inspect_jsonl::error::Error;
 use rust_inspect_jsonl::grammar;
 use rust_inspect_jsonl::merge;
 use rust_inspect_jsonl::output::{self, OutputFormat};
+use rust_inspect_jsonl::report::TopList;
 use rust_inspect_jsonl::session::{self, Event, Options};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -10,14 +11,12 @@ use unicode_width::UnicodeWidthStr;
 
 struct FailingReader {
     prefix: Cursor<Vec<u8>>,
-    failed: bool,
 }
 
 impl FailingReader {
     fn new(prefix: &[u8]) -> Self {
         Self {
             prefix: Cursor::new(prefix.to_vec()),
-            failed: false,
         }
     }
 }
@@ -28,7 +27,6 @@ impl Read for FailingReader {
         if count > 0 {
             return Ok(count);
         }
-        self.failed = true;
         Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "simulated disk failure",
@@ -42,7 +40,6 @@ impl BufRead for FailingReader {
         if !slice.is_empty() {
             return Ok(slice);
         }
-        self.failed = true;
         Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "simulated disk failure",
@@ -558,5 +555,44 @@ fn pbt_merge_keeps_each_log_in_order_and_sorts_ordered_logs_by_time() {
                 "case {case}"
             );
         }
+    }
+}
+
+#[test]
+fn pbt_top_list_matches_a_model_that_scans_every_retained_record() {
+    let mut rng = XorShift64::new(0x5EED_2026_0008);
+    for case in 0..400 {
+        let limit = rng.gen_range(12);
+        let mut top = TopList::new(limit);
+        let mut model: Vec<(u64, Option<String>, usize)> = Vec::new();
+        for line in 0..rng.gen_range(80) {
+            let score = rng.gen_range(10) as u64;
+            let id = (rng.gen_range(4) > 0).then(|| format!("id-{}", rng.gen_range(15)));
+            top.offer(
+                score,
+                id.as_deref(),
+                &json!({"Record": "event", "Line": line}),
+            )
+            .unwrap();
+
+            let position = model.partition_point(|item| item.0 >= score);
+            if position >= limit {
+                continue;
+            }
+            if let Some(existing) = model.iter().position(|item| id.is_some() && item.1 == id) {
+                if existing < position {
+                    continue;
+                }
+                model.remove(existing);
+            }
+            model.insert(position, (score, id, line));
+            model.truncate(limit);
+        }
+        let expected: Vec<Value> = model
+            .iter()
+            .enumerate()
+            .map(|(index, item)| json!({"Record": "event", "Rank": index + 1, "Line": item.2}))
+            .collect();
+        assert_eq!(top.finish().collect::<Vec<_>>(), expected, "case {case}");
     }
 }

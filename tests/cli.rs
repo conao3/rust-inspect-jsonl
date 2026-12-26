@@ -988,3 +988,21 @@ bad
         assert_eq!(rows[1]["SkippedCount"], 1);
     }
 }
+
+#[test]
+fn token_totals_beyond_u64_saturate_in_every_format() {
+    let line = r#"{"type":"assistant","message":{"usage":{"input_tokens":18446744073709551615}}}"#;
+    let log = format!("{line}\n{line}");
+    for command in ["normalize", "profile"] {
+        for format in ["json", "text", "table"] {
+            let output = session(&[command, "--session-log", &log, "--output", format]);
+            assert_eq!(output.status.code(), Some(0), "{command} {format}");
+            if format == "json" {
+                let report = &records(&output, 0)[0];
+                for usage in [&report["Session"]["Usage"], &report["Turns"][0]["Usage"]] {
+                    assert_eq!(usage["input_tokens"], u64::MAX);
+                }
+            }
+        }
+    }
+}

@@ -6,7 +6,7 @@ use crate::session::{
     Dialect, Event, Inspector, MAX_TRACKED_TEXT_BYTES, Options, SCHEMA_VERSION, Summary, ToolRole,
 };
 use crate::timestamp::epoch_millis;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::BufRead;
@@ -23,6 +23,15 @@ const TOKEN_KEYS: [&str; 6] = [
     "reasoning_output_tokens",
 ];
 type Usage = BTreeMap<&'static str, u128>;
+
+/// JSON values hold at most `u64::MAX`, so larger totals are written as that.
+fn saturated<S: Serializer>(usage: &Usage, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_map(
+        usage
+            .iter()
+            .map(|(key, total)| (key, u64::try_from(*total).unwrap_or(u64::MAX))),
+    )
+}
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "PascalCase")]
@@ -103,6 +112,7 @@ struct Call {
 struct Turn {
     turn: usize,
     timing: Timing,
+    #[serde(serialize_with = "saturated")]
     usage: Usage,
     call_count: usize,
 }
@@ -115,6 +125,7 @@ struct Session {
     parent_session_id: Option<String>,
     dialect: Option<Dialect>,
     timing: Timing,
+    #[serde(serialize_with = "saturated")]
     usage: Usage,
     call_count: usize,
     untimed_calls: usize,
@@ -220,14 +231,15 @@ impl Analyzer {
                     &raw["sessionId"]
                 };
                 session.session_id = metadata(id.as_str(), session);
-            }
-            if meta {
-                session.parent_session_id = metadata(
-                    payload
-                        .pointer("/source/subagent/thread_spawn/parent_thread_id")
-                        .and_then(Value::as_str),
-                    session,
-                );
+                // Later metadata may describe another session or omit the parent.
+                if meta && session.session_id.is_some() {
+                    session.parent_session_id = metadata(
+                        payload
+                            .pointer("/source/subagent/thread_spawn/parent_thread_id")
+                            .and_then(Value::as_str),
+                        session,
+                    );
+                }
             }
             if session.agent_id.is_none() {
                 session.agent_id = metadata(
@@ -450,6 +462,18 @@ mod tests {
         assert_eq!(report.session.timing.tool_wait_ms, 4000);
         assert_eq!(report.session.usage["input_tokens"], 7);
         assert_eq!(report.profile().longest_calls[0].tool_name, "edit");
+    }
+
+    #[test]
+    fn parent_session_comes_from_the_record_that_names_the_session() {
+        let child = r#"{"type":"session_meta","payload":{"id":"child","source":{"subagent":{"thread_spawn":{"parent_thread_id":"root"}}}}}"#;
+        let plain = r#"{"type":"session_meta","payload":{"id":"plain"}}"#;
+        let session = parse(&format!("{child}\n{plain}")).session;
+        assert_eq!(session.session_id.as_deref(), Some("child"));
+        assert_eq!(session.parent_session_id.as_deref(), Some("root"));
+        let session = parse(&format!("{plain}\n{child}")).session;
+        assert_eq!(session.session_id.as_deref(), Some("plain"));
+        assert_eq!(session.parent_session_id, None);
     }
 
     #[test]

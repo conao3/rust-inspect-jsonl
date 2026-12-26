@@ -1,6 +1,7 @@
 use serde::Serialize;
 use serde_json::{Map, Number, Value};
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::bounded::BoundedMap;
 use crate::error::{Result, other};
@@ -186,8 +187,10 @@ impl SessionTotals {
     }
 }
 
+/// Best first: the highest score, then the earliest arrival.
+type RankKey = (Reverse<u64>, u64);
+
 struct Ranked {
-    score: u64,
     id: Option<String>,
     record: Map<String, Value>,
 }
@@ -195,53 +198,63 @@ struct Ranked {
 /// Keeps the highest scores; equal scores stay in log order.
 pub struct TopList {
     limit: usize,
-    items: Vec<Ranked>,
+    arrivals: u64,
+    items: BTreeMap<RankKey, Ranked>,
+    /// Keys of the retained items that have an ID.
+    keys: HashMap<String, RankKey>,
 }
 
 impl TopList {
     pub fn new(limit: usize) -> Self {
         Self {
             limit,
-            items: Vec::new(),
+            arrivals: 0,
+            items: BTreeMap::new(),
+            keys: HashMap::new(),
         }
     }
 
     /// Ranks `record`, keeping only the best entry among those sharing an `id`.
     pub fn offer<T: Serialize>(&mut self, score: u64, id: Option<&str>, record: &T) -> Result<()> {
-        let position = self.items.partition_point(|item| item.score >= score);
-        if position >= self.limit {
+        let key = (Reverse(score), self.arrivals);
+        if self.items.len() >= self.limit
+            && self
+                .items
+                .last_key_value()
+                .is_none_or(|(last, _)| *last < key)
+        {
             return Ok(());
         }
-        if let Some(existing) = self
-            .items
-            .iter()
-            .position(|item| id.is_some() && item.id.as_deref() == id)
-        {
-            if existing < position {
-                return Ok(());
-            }
-            self.items.remove(existing);
+        let existing = id.and_then(|id| self.keys.get(id)).copied();
+        if existing.is_some_and(|existing| existing < key) {
+            return Ok(());
         }
         let record = match serde_json::to_value(record) {
             Ok(Value::Object(map)) => map,
             Ok(_) => return Err(other("a ranked record must be an object")),
             Err(error) => return Err(other(error.to_string())),
         };
-        self.items.insert(
-            position,
-            Ranked {
-                score,
-                id: id.map(str::to_owned),
-                record,
-            },
-        );
-        self.items.truncate(self.limit);
+        if let Some(existing) = existing {
+            self.items.remove(&existing);
+        }
+        if let Some(id) = id {
+            self.keys.insert(id.to_owned(), key);
+        }
+        let id = id.map(str::to_owned);
+        self.items.insert(key, Ranked { id, record });
+        self.arrivals += 1;
+        if self.items.len() > self.limit {
+            let evicted = self.items.pop_last().and_then(|(_, item)| item.id);
+            if let Some(id) = evicted {
+                self.keys.remove(&id);
+            }
+        }
         Ok(())
     }
 
     /// Returns the records from the best down, with `Rank` after the `Record` field.
     pub fn finish(self) -> impl Iterator<Item = Value> {
-        self.items.into_iter().enumerate().map(|(index, item)| {
+        self.items.into_values().enumerate().map(|(index, item)| {
             let mut ranked = Map::new();
             for (key, value) in item.record {
                 let is_record = key == "Record";

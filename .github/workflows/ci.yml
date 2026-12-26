@@ -22,7 +22,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
-      CARGO_BUILD_JOBS: '2'
+      CARGO_BUILD_JOBS: '4'
       RUST_TEST_THREADS: '2'
     steps:
       - uses: actions/checkout@v7.0.1
@@ -33,10 +33,19 @@ jobs:
         run: nix develop --command make check
       - name: Check Nix formatting
         run: nix fmt -- --check
-      - name: Run flake checks
-        run: nix flake check
       - name: Dry-run crates.io package verification
         run: nix develop --command cargo publish --locked --dry-run
+
+  flake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v32.1.1
+      - name: Run flake checks
+        run: nix flake check
 
   audit:
     runs-on: ubuntu-latest

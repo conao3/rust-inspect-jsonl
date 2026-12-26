@@ -542,6 +542,7 @@ fn codex_tool_payload<'a>(kind: &str, record: &'a Value) -> Option<&'a Value> {
 fn payload_info(value: &Value) -> Result<PayloadInfo<'_>> {
     let payload = value
         .get("message")
+        .filter(|v| !v.is_null())
         .or_else(|| value.get("payload"))
         .unwrap_or(value);
 
@@ -659,11 +660,7 @@ fn content_item_chars(value: &Value) -> Result<usize> {
             Some("tool_use" | "server_tool_use" | "mcp_tool_use") => {
                 map.get("input").map_or(Ok(0), raw_value_chars)
             }
-            Some(kind)
-                if kind == "tool_result"
-                    || kind == "mcp_tool_result"
-                    || kind.ends_with("_tool_result") =>
-            {
+            Some(kind) if kind == "tool_result" || kind.ends_with("_tool_result") => {
                 map.get("content").map_or(Ok(0), tool_output_chars)
             }
             _ => serialized_chars(value),
@@ -742,6 +739,27 @@ mod tests {
         assert_eq!(events[0]["Usage"], json!({"input_tokens": 5}));
         assert_eq!(events[1]["Usage"], json!({}));
         assert_eq!(events[2]["Usage"], json!({}));
+    }
+
+    #[test]
+    fn null_message_falls_back_to_payload_or_top_level_content() {
+        let input = concat!(
+            r#"{"message":null,"payload":{"type":"function_call","name":"f","arguments":"{}"}}"#,
+            "\n",
+            r#"{"message":null,"type":"user","content":"hello"}"#,
+            "\n",
+            r#"{"message":null}"#,
+        );
+        let (events, _) = collect_events(input.as_bytes());
+        let payloads: Vec<_> = events.iter().map(|event| &event["Payload"]).collect();
+        assert_eq!(
+            payloads,
+            [
+                &json!({"Kind": "function_call", "Kinds": ["function_call"], "Chars": 2}),
+                &json!({"Kind": "text", "Kinds": ["text"], "Chars": 5}),
+                &json!({"Kind": "object", "Kinds": ["object"], "Chars": 16}),
+            ]
+        );
     }
 
     #[test]
