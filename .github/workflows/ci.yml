@@ -29,6 +29,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@v32.1.1
+      - uses: nix-community/cache-nix-action@v7.0.2
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
       - name: Check Rust workspace
         run: nix develop --command make check
       - name: Check Nix formatting
@@ -44,6 +48,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@v32.1.1
+      - uses: nix-community/cache-nix-action@v7.0.2
+        with:
+          primary-key: nix-flake-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
       - name: Run flake checks
         run: nix flake check
 
@@ -55,5 +63,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@v32.1.1
+      - uses: nix-community/cache-nix-action@v7.0.2
+        with:
+          primary-key: nix-audit-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
       - name: Check dependency advisories, licenses, and sources
         run: nix develop --command make audit
